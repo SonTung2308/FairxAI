@@ -1,0 +1,21 @@
+# Ignore toàn bộ nội dung bên trong checkpoints, nhưng vẫn giữ thư mục
+checkpoints/*
+!checkpoints/.gitkeep
+
+# Ignore toàn bộ nội dung bên trong data, nhưng vẫn giữ thư mục
+data/*
+!data/.gitkeep
+
+# Ignore toàn bộ thư mục sau và mọi file/thu mục con của chúng
+encoder4editing/
+stylegan3/
+editing_vectors/
+pretrained/
+
+# (Tùy chọn) Ignore một số file hệ thống và cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.DS_Store
+.ipynb_checkpoints/

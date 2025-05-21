@@ -1,0 +1,34 @@
+{
+  "source": "Pretrained model from checkpoints/model.pth",
+  "dataset_split": "FairFace 0.25 validation set",
+  "accuracy": {
+    "race_7c": 0.6674,
+    "gender": 0.9267,
+    "age": 0.5572
+  },
+  "per_class_race_accuracy": {
+    "White": 0.69,
+    "Black": 0.70,
+    "Latino_Hispanic": 0.84,
+    "East_Asian": 0.71,
+    "Southeast_Asian": 0.61,
+    "Indian": 0.50,
+    "Middle_Eastern": 0.61
+  },
+  "per_class_gender_accuracy": {
+    "Male": 0.93,
+    "Female": 0.92
+  },
+  "per_class_age_accuracy": {
+    "0": 0.75,
+    "1": 0.78,
+    "2": 0.47,
+    "3": 0.64,
+    "4": 0.46,
+    "5": 0.43,
+    "6": 0.44,
+    "7": 0.37,
+    "8": 0.51
+  },
+  "notes": "All results are derived from predictions made by checkpoints/model.pth on FairFace validation set. Confusion matrices saved separately as PNG."
+}
