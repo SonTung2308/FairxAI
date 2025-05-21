@@ -66,13 +66,13 @@ This will benchmark the original pretrained model on FairFace using the `race_7c
 
 ---
 
-### **1.6 Download latents vector for gender, age
+### **1.6 Download latents vector for gender, age**
 Download the following pretrained models and place them in the `editing_vectors/` directory:
 
 * `age.pt`: [Download link](https://drive.google.com/drive/u/0/folders/1vEsX_B2C0JnF3bq0QTSYAds1pqEDE6C1) 
 * `gender.pth`: [Download link](https://drive.google.com/drive/u/0/folders/1vEsX_B2C0JnF3bq0QTSYAds1pqEDE6C1)
 
-### **1.6 Encode Latent Representations**
+### **1.7 Encode Latent Representations**
 
 ```bash
 python scripts/encode_latents.py
