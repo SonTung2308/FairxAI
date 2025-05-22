@@ -70,7 +70,7 @@ This will benchmark the original pretrained model on FairFace using the `race_7c
 Download the following pretrained models and place them in the `editing_vectors/` directory:
 
 * `age.pt`: [Download link](https://drive.google.com/drive/u/0/folders/1vEsX_B2C0JnF3bq0QTSYAds1pqEDE6C1) 
-* `gender.pth`: [Download link](https://drive.google.com/drive/u/0/folders/1vEsX_B2C0JnF3bq0QTSYAds1pqEDE6C1)
+* `gender.pt`: [Download link](https://drive.google.com/drive/u/0/folders/1vEsX_B2C0JnF3bq0QTSYAds1pqEDE6C1)
 
 ### **1.7 Encode Latent Representations**
 
