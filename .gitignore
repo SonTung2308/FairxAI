@@ -13,6 +13,7 @@ pretrained/
 latents/*.npy
 editing_vectors/*.pt
 counterfactuals/
+results/cf_plannning/
 
 # (Tùy chọn) Ignore một số file hệ thống và cache
 __pycache__/
