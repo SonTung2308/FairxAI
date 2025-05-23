@@ -82,6 +82,36 @@ This encodes each image in `data/images/train` using the `e4e` encoder and saves
 
 ---
 
+### **1.7.1 Plan Counterfactual Distribution**
+
+Before generating counterfactual images, you need to create a distribution plan that specifies how many counterfactuals should be generated for each group (e.g., race, gender, age) to achieve a balanced dataset. This plan is saved as a JSON file and is used in the next step.
+
+You can generate a sample planning file using a script (replace with your actual script name if different):
+
+```bash
+python scripts/plan_cf_distribution.py --input_csv data/splits/train.csv --output_json results/cf_planning/cf_generation_plan.json
+```
+
+- The planning script analyzes the current dataset and outputs a JSON file specifying the number of counterfactuals needed per group.
+- This file is required as input for the counterfactual generation step (`--cf_planning_file`).
+- Adjust the script and parameters as needed to match your fairness or balancing criteria.
+
+---
+
+### **1.8 Generate Counterfactuals Based on Distribution**
+
+Generate counterfactual images for each subject to balance the dataset across sensitive attributes (race, gender, age) according to a specified distribution plan. This step uses the latent vectors and pretrained direction vectors to create counterfactuals that help mitigate bias.
+
+```bash
+python scripts/generate_cf_images.py --latent_path latents/improved_latents.npy --label_path latents/improved_labels.npy --directions_dir editing_vectors --output_dir counterfactuals/ --data_dir data --cf_planning_file results/cf_planning/cf_generation_plan.json --device cuda --decoder_ckpt pretrained/stylegan3-t-ffhq-1024x1024.pkl
+```
+
+- This script generates counterfactual images for each original image, modifying race, gender, and age attributes based on the distribution specified in the planning file.
+- The generated images and their metadata are saved in the `counterfactuals/` directory.
+- The process ensures the number of counterfactuals per group matches the desired distribution for fair benchmarking and debiasing.
+
+---
+
 ## **2. Folder Structure**
 
 ```
@@ -100,5 +130,3 @@ FairxAI/
 └── README.md
 ...
 ```
-
----
