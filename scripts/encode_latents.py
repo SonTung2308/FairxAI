@@ -81,51 +81,37 @@ class ImprovedStyleGAN3Projector:
         
         return torch.nn.functional.mse_loss(feat1, feat2)
     
-    def project_multistage(self, target_image, verbose=False):
+    def project_multistage(self, target_image, verbose=False, iters_stage1=500, iters_stage2=500):
         """Multi-stage projection with different learning rates"""
         target_image = target_image.to(self.device).to(torch.float32)
-        
-        # Stage 1: Fast convergence with higher LR
         w = self.w_avg.clone().detach().requires_grad_(True)
         optimizer = torch.optim.Adam([w], lr=0.1)
-        
-        for i in range(500):
+        for i in range(iters_stage1):
             synth_image = self.G.synthesis(w)
             loss = torch.nn.functional.mse_loss(synth_image, target_image)
             reg_loss = 0.01 * ((w - self.w_avg) ** 2).sum()
             total_loss = loss + reg_loss
-            
             optimizer.zero_grad()
             total_loss.backward()
             optimizer.step()
-        
-        # Stage 2: Fine-tuning with lower LR and perceptual loss
         optimizer = torch.optim.Adam([w], lr=0.01)
-        
-        pbar = range(500)
+        pbar = range(iters_stage2)
         if verbose:
             pbar = tqdm(pbar, desc='Fine-tuning projection')
-            
         for i in pbar:
             synth_image = self.G.synthesis(w)
-            
-            # Combine MSE and perceptual loss
             mse_loss = torch.nn.functional.mse_loss(synth_image, target_image)
             perc_loss = self.perceptual_loss(synth_image, target_image)
             reg_loss = 0.01 * ((w - self.w_avg) ** 2).sum()
-            
             total_loss = mse_loss + 0.1 * perc_loss + reg_loss
-            
             optimizer.zero_grad()
             total_loss.backward()
             optimizer.step()
-            
             if verbose and i % 100 == 0:
                 pbar.set_postfix(
                     mse=f"{mse_loss.item():.4f}",
                     perc=f"{perc_loss.item():.4f}"
                 )
-                
         return w.detach()
 
 class BinaryRaceDirectionTrainer:
@@ -194,7 +180,7 @@ class BinaryRaceDirectionTrainer:
                     direction, separation = self._train_layer_direction(X_layer, y_binary, class1, class2)
                     
                     if separation > best_separation:
-                        best_separation = separation
+                        best_separation = separation;
                         best_direction = direction
             
             return best_direction if best_separation > 0.1 else None
@@ -304,42 +290,47 @@ def encode_images_with_improved_projection(df, projector, trainer, device, img_d
     # Use subset of data if num_samples is specified
     if num_samples is not None:
         df = df.head(num_samples)
-        
     print(f"Projecting {len(df)} images with improved method...")
-    
+
+    # Reduce projection iterations for speed
+    projection_iters_stage1 = 100  # Reduce from 500
+    projection_iters_stage2 = 100  # Reduce from 500
+
     for idx, row in tqdm(df.iterrows(), total=len(df), desc="Projecting to W-space"):
         try:
             img_path = os.path.join(img_dir, os.path.basename(row['file']))
             if not os.path.exists(img_path):
                 continue
-                
+
             label = row['race_7c']
-            
+
             # Load and preprocess image
             img = Image.open(img_path).convert('RGB')
             img_tensor = transform_func(img).unsqueeze(0).to(device)
-            
-            # Project with improved method
-            w = projector.project_multistage(img_tensor, verbose=(idx == 0))
-            
+
+            # Project with improved method (fewer iterations)
+            w = projector.project_multistage(img_tensor, verbose=(idx == 0), 
+                                             iters_stage1=projection_iters_stage1, 
+                                             iters_stage2=projection_iters_stage2)
+
             latents.append(w.cpu().numpy())
             labels.append(int(label))
-            
+
         except Exception as e:
             print(f"[WARN] Failed to project {img_path}: {e}")
             continue
-    
+
     if not latents:
         raise ValueError("No images were successfully encoded!")
-    
+
     latents_array = np.vstack(latents)
     labels_array = np.array(labels)
-    
+
     # Immediately train directions on the encoded latents
     print("\n[INFO] Training race directions on encoded latents...")
     directions_saved = trainer.train_pairwise_directions(latents_array, labels_array, "editing_vectors")
     print(f"[INFO] Successfully trained {directions_saved} race directions")
-    
+
     return latents_array, labels_array
 
 def main():
@@ -349,12 +340,13 @@ def main():
     parser.add_argument('--out_labels', type=str, default='latents/labels.npy')
     parser.add_argument('--device', type=str, default='cuda')
     parser.add_argument('--stylegan_weights', type=str, default='pretrained/stylegan3-t-ffhq-1024x1024.pkl')
-    parser.add_argument('--num_samples', type=int, default=50, help='Number of samples to process')
+    parser.add_argument('--num_samples', type=int, default=None, help='Number of samples to process (set to None to use all)')
     parser.add_argument('--img_dir', type=str, default='data/images/train', help='Directory containing images')
     args = parser.parse_args()
 
     # Setup
     os.makedirs(os.path.dirname(args.out_latents), exist_ok=True)
+    os.environ["CUDA_VISIBLE_DEVICES"] = "1"
     device = torch.device(args.device)
 
     # Load data
@@ -362,22 +354,46 @@ def main():
     df = pd.read_csv(args.csv).drop_duplicates(subset='file')
     
     # Balance dataset by race for better direction training
-    race_counts = df['race_7c'].value_counts()
-    min_samples_per_race = min(race_counts.min(), args.num_samples // 7)
+    if args.num_samples is not None:
+        race_counts = df['race_7c'].value_counts()
+        min_samples_per_race = min(race_counts.min(), args.num_samples // 7)
+        balanced_dfs = []
+        for race in range(7):
+            race_df = df[df['race_7c'] == race]
+            if len(race_df) > 0:
+                sampled = race_df.sample(min(len(race_df), min_samples_per_race), random_state=42)
+                balanced_dfs.append(sampled)
+        if balanced_dfs:
+            df = pd.concat(balanced_dfs, ignore_index=True)
+            df = df.sample(frac=1, random_state=42).reset_index(drop=True)  # Shuffle
+        print(f"[INFO] Using {len(df)} balanced samples")
+        print(f"Race distribution: {df['race_7c'].value_counts().sort_index().tolist()}")
+    else:
+        print(f"[INFO] Using all {len(df)} samples from train.csv for encoding.")
     
-    balanced_dfs = []
-    for race in range(7):
-        race_df = df[df['race_7c'] == race]
-        if len(race_df) > 0:
-            sampled = race_df.sample(min(len(race_df), min_samples_per_race), random_state=42)
-            balanced_dfs.append(sampled)
-    
-    if balanced_dfs:
-        df = pd.concat(balanced_dfs, ignore_index=True)
-        df = df.sample(frac=1, random_state=42).reset_index(drop=True)  # Shuffle
-    
-    print(f"[INFO] Using {len(df)} balanced samples")
-    print(f"Race distribution: {df['race_7c'].value_counts().sort_index().tolist()}")
+    # --- Select only as many images as needed for CF plan ---
+    cf_plan_path = 'results/cf_planning/cf_generation_plan.json'
+    if os.path.exists(cf_plan_path):
+        import json
+        with open(cf_plan_path, 'r') as f:
+            cf_plan = json.load(f)
+        needed_per_race = {v['race_id']: v['needed_cf_total'] for k, v in cf_plan['cf_plan'].items()}
+        cf_per_image = list(cf_plan['cf_plan'].values())[0]['cf_per_image']
+        # For each race, sample ceil(needed_cf_total / cf_per_image) images
+        selected_dfs = []
+        for race_id, needed in needed_per_race.items():
+            n_images = int(np.ceil(needed / cf_per_image))
+            race_df = df[df['race_7c'] == race_id]
+            if len(race_df) > 0:
+                sampled = race_df.sample(min(len(race_df), n_images), random_state=42)
+                selected_dfs.append(sampled)
+        if selected_dfs:
+            df = pd.concat(selected_dfs, ignore_index=True)
+            df = df.sample(frac=1, random_state=42).reset_index(drop=True)
+        print(f"[INFO] Selected {len(df)} images to match CF plan (per race group)")
+    else:
+        print("[WARN] CF plan not found, using all data or --num_samples if set.")
+    # --- End selection for CF plan ---
     
     # Load StyleGAN3 generator
     G = load_stylegan_generator(args.stylegan_weights, device)

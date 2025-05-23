@@ -681,7 +681,7 @@ def main():
     parser.add_argument('--latent_path', type=str, default='latents/improved_latents.npy')
     parser.add_argument('--label_path', type=str, default='latents/improved_labels.npy')
     parser.add_argument('--directions_dir', type=str, default='editing_vectors')
-    parser.add_argument('--output_dir', type=str, default='counterfactuals/')
+    parser.add_argument('--output_dir', type=str, default='counterfactuals/images')
     parser.add_argument('--data_dir', type=str, default='data', help='Data directory containing train.csv')
     parser.add_argument('--cf_planning_file', type=str, default='results/cf_planning/cf_generation_plan.json', help='CF planning file')
     parser.add_argument('--device', type=str, default='cuda')
@@ -771,45 +771,23 @@ def main():
         processed_subjects=processed_subjects, existing_metadata=existing_metadata
     )
     
-    # Save metadata to CSV
+    # Save metadata to CSV (single file, only counterfactuals, in counterfactuals/)
     if 'metadata' in globals() and metadata:
-        csv_path = os.path.join(args.output_dir, 'train_cf.csv')
-        
-        # Define fieldnames in the required order
+        # Save only counterfactuals
+        csv_path_cf = os.path.join('counterfactuals', 'train_cf.csv')
+        os.makedirs('counterfactuals', exist_ok=True)
         fieldnames = [
             'file', 'subject_id', 'race', 'gender', 'age', 
             'is_cf', 'cf_type', 'cf_strength', 'race_name', 'gender_name'
         ]
-        
-        with open(csv_path, 'w', newline='') as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
+        # Update file paths to include images/ prefix
+        cf_metadata = [dict(m, file=os.path.join('images', m['file'])) for m in metadata if m['is_cf']]
+        with open(csv_path_cf, 'w', newline='') as f_cf:
+            writer = csv.DictWriter(f_cf, fieldnames=fieldnames)
             writer.writeheader()
-            writer.writerows(metadata)
+            writer.writerows(cf_metadata)
+        print(f"[INFO] Counterfactuals metadata saved to: {csv_path_cf}")
         
-        print(f"[INFO] Metadata saved to: {csv_path}")
-        
-        # Print summary statistics
-        total_images = len(metadata)
-        originals = len([m for m in metadata if not m['is_cf']])
-        counterfactuals = len([m for m in metadata if m['is_cf']])
-        
-        print(f"\n[SUMMARY]")
-        print(f"Total images generated: {total_images}")
-        print(f"Original images: {originals}")
-        print(f"Counterfactual images: {counterfactuals}")
-        print(f"CF per original: {counterfactuals / originals if originals > 0 else 0:.1f}")
-        
-        # Count by CF type
-        cf_types = {}
-        for m in metadata:
-            if m['is_cf']:
-                cf_type = m.get('cf_type', 'unknown')
-                cf_types[cf_type] = cf_types.get(cf_type, 0) + 1
-        
-        print(f"CF breakdown by type:")
-        for cf_type, count in cf_types.items():
-            print(f"  {cf_type}: {count} images")
-
     print(f"[DONE] All counterfactuals saved to: {args.output_dir}")
 
 
