@@ -7,10 +7,12 @@ data/*
 !data/.gitkeep
 
 # Ignore toàn bộ thư mục sau và mọi file/thu mục con của chúng
-encoder4editing/
 stylegan3/
 editing_vectors/
 pretrained/
+latents/*.npy
+editing_vectors/*.pt
+counterfactuals/
 
 # (Tùy chọn) Ignore một số file hệ thống và cache
 __pycache__/

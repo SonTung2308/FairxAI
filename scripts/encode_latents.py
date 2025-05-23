@@ -1,80 +1,406 @@
 import os
+import sys
 import torch
-import argparse
 import numpy as np
 import pandas as pd
 from PIL import Image
 from tqdm import tqdm
 from torchvision import transforms
+import time
+from argparse import ArgumentParser
+from sklearn.preprocessing import StandardScaler
+from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 
-# === assume e4e encoder is already set up and in path ===
-import sys
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from encoder4editing.models.psp import pSp   # e4e encoder class
-from encoder4editing.utils.common import tensor2im
+# Setup paths
+project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+sys.path.append(project_root)
+stylegan3_path = os.path.join(project_root, 'stylegan3')
+sys.path.append(stylegan3_path)
 
-IMG_DIR = 'data/images/train'
-CSV_PATH = 'data/splits/train.csv'
-OUTPUT_LATENTS = 'latents/latents.npy'
-OUTPUT_LABELS = 'latents/labels.npy'
+try:
+    import dnnlib
+    from stylegan3.legacy import load_network_pkl
+except ImportError as e:
+    print(f"Error importing StyleGAN3 modules: {e}")
+    print("Current sys.path:", sys.path)
+    sys.exit(1)
 
-transform = transforms.Compose([
-    transforms.Resize((512, 512)),
-    transforms.ToTensor(),
-    transforms.Normalize([0.5], [0.5])
-])
+def load_stylegan_generator(pkl_path, device):
+    """Load StyleGAN3 generator from pickle file"""
+    print(f"Loading StyleGAN3 generator from {pkl_path}")
+    with open(pkl_path, 'rb') as f:
+        G = load_network_pkl(f)['G_ema'].to(device)
+    G.eval()
+    return G
 
-@torch.no_grad()
-def encode_images(encoder, df, device):
+class ImprovedStyleGAN3Projector:
+    """
+    Improved projector with better initialization and multi-stage optimization
+    """
+    def __init__(self, G, device, w_avg_samples=10000):
+        self.G = G
+        self.device = device
+        
+        # Precompute W average
+        z_samples = torch.randn(w_avg_samples, self.G.z_dim, device=device)
+        with torch.no_grad():
+            self.w_avg = self.G.mapping(z_samples, None).mean(0, keepdim=True)
+        
+        # Setup feature extractor for perceptual loss
+        self.setup_perceptual_loss()
+    
+    def setup_perceptual_loss(self):
+        """Setup VGG-based perceptual loss"""
+        try:
+            import torchvision.models as models
+            self.vgg = models.vgg16(pretrained=True).features[:16].to(self.device).eval()
+            for param in self.vgg.parameters():
+                param.requires_grad = False
+        except:
+            print("VGG not available, using MSE loss only")
+            self.vgg = None
+    
+    def perceptual_loss(self, img1, img2):
+        """Compute perceptual loss using VGG features"""
+        if self.vgg is None:
+            return torch.nn.functional.mse_loss(img1, img2)
+        
+        # Resize to VGG input size
+        img1_small = torch.nn.functional.interpolate(img1, size=(224, 224), mode='bilinear')
+        img2_small = torch.nn.functional.interpolate(img2, size=(224, 224), mode='bilinear')
+        
+        # Normalize for VGG
+        mean = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1).to(self.device)
+        std = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1).to(self.device)
+        img1_norm = (img1_small * 0.5 + 0.5 - mean) / std
+        img2_norm = (img2_small * 0.5 + 0.5 - mean) / std
+        
+        # Extract features
+        feat1 = self.vgg(img1_norm)
+        feat2 = self.vgg(img2_norm)
+        
+        return torch.nn.functional.mse_loss(feat1, feat2)
+    
+    def project_multistage(self, target_image, verbose=False):
+        """Multi-stage projection with different learning rates"""
+        target_image = target_image.to(self.device).to(torch.float32)
+        
+        # Stage 1: Fast convergence with higher LR
+        w = self.w_avg.clone().detach().requires_grad_(True)
+        optimizer = torch.optim.Adam([w], lr=0.1)
+        
+        for i in range(500):
+            synth_image = self.G.synthesis(w)
+            loss = torch.nn.functional.mse_loss(synth_image, target_image)
+            reg_loss = 0.01 * ((w - self.w_avg) ** 2).sum()
+            total_loss = loss + reg_loss
+            
+            optimizer.zero_grad()
+            total_loss.backward()
+            optimizer.step()
+        
+        # Stage 2: Fine-tuning with lower LR and perceptual loss
+        optimizer = torch.optim.Adam([w], lr=0.01)
+        
+        pbar = range(500)
+        if verbose:
+            pbar = tqdm(pbar, desc='Fine-tuning projection')
+            
+        for i in pbar:
+            synth_image = self.G.synthesis(w)
+            
+            # Combine MSE and perceptual loss
+            mse_loss = torch.nn.functional.mse_loss(synth_image, target_image)
+            perc_loss = self.perceptual_loss(synth_image, target_image)
+            reg_loss = 0.01 * ((w - self.w_avg) ** 2).sum()
+            
+            total_loss = mse_loss + 0.1 * perc_loss + reg_loss
+            
+            optimizer.zero_grad()
+            total_loss.backward()
+            optimizer.step()
+            
+            if verbose and i % 100 == 0:
+                pbar.set_postfix(
+                    mse=f"{mse_loss.item():.4f}",
+                    perc=f"{perc_loss.item():.4f}"
+                )
+                
+        return w.detach()
+
+class BinaryRaceDirectionTrainer:
+    """Train specific binary directions for better race separation"""
+    
+    def __init__(self, device):
+        self.device = device
+        self.race_names = {
+            0: "White", 1: "Black", 2: "Latino", 3: "East_Asian",
+            4: "Southeast_Asian", 5: "Indian", 6: "Middle_Eastern"
+        }
+    
+    def train_pairwise_directions(self, latents, labels, output_dir):
+        """Train binary directions for important race pairs"""
+        os.makedirs(output_dir, exist_ok=True)
+        
+        # Important race pairs for transformation
+        important_pairs = [
+            (0, 1, "White_to_Black"),
+            (0, 2, "White_to_Latino"), 
+            (0, 3, "White_to_EastAsian"),
+            (1, 2, "Black_to_Latino"),
+            (1, 3, "Black_to_EastAsian"),
+            (2, 3, "Latino_to_EastAsian"),
+        ]
+        
+        successful_directions = []
+        
+        print("\n=== Training Binary Race Directions ===")
+        for class1, class2, pair_name in important_pairs:
+            direction = self._train_binary_direction(latents, labels, class1, class2, pair_name)
+            if direction is not None:
+                save_path = os.path.join(output_dir, f"direction_{pair_name}.pt")
+                torch.save(direction, save_path)
+                successful_directions.append((pair_name, direction))
+                print(f"✅ Saved {pair_name} direction")
+            else:
+                print(f"⚠️  Failed to train {pair_name} direction")
+        
+        # Create ensemble direction if we have multiple successful directions
+        if len(successful_directions) > 1:
+            self._create_ensemble_direction(successful_directions, output_dir)
+        
+        return len(successful_directions)
+    
+    def _train_binary_direction(self, latents, labels, class1, class2, pair_name):
+        """Train direction for specific race pair using multiple methods"""
+        
+        # Filter to binary problem
+        mask = (labels == class1) | (labels == class2)
+        if np.sum(mask) < 10:  # Need minimum samples
+            return None
+            
+        X_binary = latents[mask]
+        y_binary = labels[mask]
+        
+        # Try multiple layers if W-space
+        if X_binary.ndim == 3:
+            best_direction = None
+            best_separation = 0
+            
+            # Test different layers
+            for layer_idx in [0, 4, 8, 12, 15]:
+                if layer_idx < X_binary.shape[1]:
+                    X_layer = X_binary[:, layer_idx, :]
+                    direction, separation = self._train_layer_direction(X_layer, y_binary, class1, class2)
+                    
+                    if separation > best_separation:
+                        best_separation = separation
+                        best_direction = direction
+            
+            return best_direction if best_separation > 0.1 else None
+        else:
+            direction, separation = self._train_layer_direction(X_binary, y_binary, class1, class2)
+            return direction if separation > 0.1 else None
+    
+    def _train_layer_direction(self, X, y, class1, class2):
+        """Train direction for specific layer using ensemble of methods"""
+        from sklearn.svm import SVC
+        from sklearn.ensemble import RandomForestClassifier
+        
+        # Standardize features
+        scaler = StandardScaler()
+        X_scaled = scaler.fit_transform(X)
+        
+        directions = []
+        separations = []
+        
+        # Method 1: SVM
+        try:
+            svm = SVC(kernel='linear', C=10.0)
+            svm.fit(X_scaled, y)
+            direction_svm = svm.coef_[0] / scaler.scale_
+            direction_svm = direction_svm / np.linalg.norm(direction_svm)
+            
+            # Test separation
+            sep = self._test_separation(X, y, direction_svm, class1, class2)
+            if sep > 0:
+                directions.append(direction_svm)
+                separations.append(sep)
+        except:
+            pass
+        
+        # Method 2: LDA
+        try:
+            lda = LinearDiscriminantAnalysis()
+            lda.fit(X_scaled, y)
+            direction_lda = lda.coef_[0] / scaler.scale_
+            direction_lda = direction_lda / np.linalg.norm(direction_lda)
+            
+            sep = self._test_separation(X, y, direction_lda, class1, class2)
+            if sep > 0:
+                directions.append(direction_lda)
+                separations.append(sep)
+        except:
+            pass
+        
+        # Method 3: Mean difference (simple but effective)
+        try:
+            mean1 = np.mean(X[y == class1], axis=0)
+            mean2 = np.mean(X[y == class2], axis=0)
+            direction_mean = mean2 - mean1
+            direction_mean = direction_mean / np.linalg.norm(direction_mean)
+            
+            sep = self._test_separation(X, y, direction_mean, class1, class2)
+            if sep > 0:
+                directions.append(direction_mean)
+                separations.append(sep)
+        except:
+            pass
+        
+        if not directions:
+            return None, 0
+        
+        # Weighted ensemble based on separation quality
+        weights = np.array(separations)
+        weights = weights / weights.sum()
+        
+        ensemble_direction = np.average(directions, axis=0, weights=weights)
+        ensemble_direction = ensemble_direction / np.linalg.norm(ensemble_direction)
+        
+        final_separation = self._test_separation(X, y, ensemble_direction, class1, class2)
+        
+        return torch.tensor(ensemble_direction, dtype=torch.float32), final_separation
+    
+    def _test_separation(self, X, y, direction, class1, class2):
+        """Test how well direction separates two classes"""
+        proj1 = np.mean(X[y == class1].dot(direction))
+        proj2 = np.mean(X[y == class2].dot(direction))
+        return abs(proj1 - proj2)
+    
+    def _create_ensemble_direction(self, successful_directions, output_dir):
+        """Create ensemble direction from multiple binary directions"""
+        directions = [dir.numpy() for _, dir in successful_directions]
+        
+        # Simple average ensemble
+        ensemble_dir = np.mean(directions, axis=0)
+        ensemble_dir = ensemble_dir / np.linalg.norm(ensemble_dir)
+        
+        ensemble_tensor = torch.tensor(ensemble_dir, dtype=torch.float32)
+        save_path = os.path.join(output_dir, "direction_ensemble_race.pt")
+        torch.save(ensemble_tensor, save_path)
+        print(f"✅ Saved ensemble race direction")
+
+def encode_images_with_improved_projection(df, projector, trainer, device, img_dir='data/images/train', num_samples=None):
+    """Encode images with improved projection and immediate direction training"""
+    transform_func = transforms.Compose([
+        transforms.Resize((1024, 1024)),
+        transforms.ToTensor(),
+        transforms.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5])
+    ])
+    
     latents = []
     labels = []
-
-    for _, row in tqdm(df.iterrows(), total=len(df)):
-        img_path = os.path.join('data/images/train', os.path.basename(row['file']))
-        label = row['race_7c']
-
+    
+    # Use subset of data if num_samples is specified
+    if num_samples is not None:
+        df = df.head(num_samples)
+        
+    print(f"Projecting {len(df)} images with improved method...")
+    
+    for idx, row in tqdm(df.iterrows(), total=len(df), desc="Projecting to W-space"):
         try:
+            img_path = os.path.join(img_dir, os.path.basename(row['file']))
+            if not os.path.exists(img_path):
+                continue
+                
+            label = row['race_7c']
+            
+            # Load and preprocess image
             img = Image.open(img_path).convert('RGB')
-            img_tensor = transform(img).unsqueeze(0).to(device)
-            _, codes = encoder(img_tensor, randomize_noise=False, return_latents=True)  # [1, 18, 512]
-            latent_avg = encoder.latent_avg
-            if latent_avg.ndim == 1:
-                latent_avg = latent_avg.unsqueeze(0)
-            latent_code = codes + latent_avg  # [1, 18, 512]
-            latents.append(latent_code[:, 0, :].cpu().numpy())  # lấy layer đầu tiên (style vector)
-            labels.append(label)
+            img_tensor = transform_func(img).unsqueeze(0).to(device)
+            
+            # Project with improved method
+            w = projector.project_multistage(img_tensor, verbose=(idx == 0))
+            
+            latents.append(w.cpu().numpy())
+            labels.append(int(label))
+            
         except Exception as e:
-            print(f"[WARN] Skipping {img_path}: {e}")
+            print(f"[WARN] Failed to project {img_path}: {e}")
+            continue
+    
+    if not latents:
+        raise ValueError("No images were successfully encoded!")
+    
+    latents_array = np.vstack(latents)
+    labels_array = np.array(labels)
+    
+    # Immediately train directions on the encoded latents
+    print("\n[INFO] Training race directions on encoded latents...")
+    directions_saved = trainer.train_pairwise_directions(latents_array, labels_array, "editing_vectors")
+    print(f"[INFO] Successfully trained {directions_saved} race directions")
+    
+    return latents_array, labels_array
 
-    return np.concatenate(latents, axis=0), np.array(labels)
-
-if __name__ == '__main__':
-    from argparse import Namespace
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--ckpt', type=str, required=True, help='Path to e4e encoder checkpoint (.pt)')
+def main():
+    parser = ArgumentParser()
+    parser.add_argument('--csv', type=str, default='data/splits/train.csv')
+    parser.add_argument('--out_latents', type=str, default='latents/latents.npy')
+    parser.add_argument('--out_labels', type=str, default='latents/labels.npy')
     parser.add_argument('--device', type=str, default='cuda')
+    parser.add_argument('--stylegan_weights', type=str, default='pretrained/stylegan3-t-ffhq-1024x1024.pkl')
+    parser.add_argument('--num_samples', type=int, default=50, help='Number of samples to process')
+    parser.add_argument('--img_dir', type=str, default='data/images/train', help='Directory containing images')
     args = parser.parse_args()
 
-    os.makedirs('latents', exist_ok=True)
-
+    # Setup
+    os.makedirs(os.path.dirname(args.out_latents), exist_ok=True)
     device = torch.device(args.device)
-    print(f"[INFO] Loading e4e encoder from {args.ckpt}...")
-    ckpt = torch.load(args.ckpt, map_location=device)
-    opts_dict = ckpt['opts']
-    opts_dict['stylegan_weights'] = 'encoder4editing/pretrained_models/stylegan2.pt'
-    opts_dict['checkpoint_path'] = args.ckpt
-    opts_dict['device'] = args.device
-    opts_dict['start_from_latent_avg'] = True
-    opts = Namespace(**opts_dict)
 
-    encoder = pSp(opts)
-    encoder.load_state_dict(ckpt['state_dict'])
-    encoder.eval().to(device)
+    # Load data
+    print(f"[INFO] Loading dataset from {args.csv}")
+    df = pd.read_csv(args.csv).drop_duplicates(subset='file')
+    
+    # Balance dataset by race for better direction training
+    race_counts = df['race_7c'].value_counts()
+    min_samples_per_race = min(race_counts.min(), args.num_samples // 7)
+    
+    balanced_dfs = []
+    for race in range(7):
+        race_df = df[df['race_7c'] == race]
+        if len(race_df) > 0:
+            sampled = race_df.sample(min(len(race_df), min_samples_per_race), random_state=42)
+            balanced_dfs.append(sampled)
+    
+    if balanced_dfs:
+        df = pd.concat(balanced_dfs, ignore_index=True)
+        df = df.sample(frac=1, random_state=42).reset_index(drop=True)  # Shuffle
+    
+    print(f"[INFO] Using {len(df)} balanced samples")
+    print(f"Race distribution: {df['race_7c'].value_counts().sort_index().tolist()}")
+    
+    # Load StyleGAN3 generator
+    G = load_stylegan_generator(args.stylegan_weights, device)
+    
+    # Setup improved projector and direction trainer
+    projector = ImprovedStyleGAN3Projector(G, device)
+    trainer = BinaryRaceDirectionTrainer(device)
+    
+    # Encode images and train directions
+    print("[INFO] Starting improved projection and direction training...")
+    latents, labels = encode_images_with_improved_projection(
+        df, projector, trainer, device, img_dir=args.img_dir
+    )
+    
+    # Save results
+    print(f"[INFO] Saving {len(latents)} latent codes to {args.out_latents}")
+    np.save(args.out_latents, latents)
+    np.save(args.out_labels, labels)
+    
+    print(f"[DONE] Improved encoding complete!")
+    print(f"- Latent codes: {latents.shape}")
+    print(f"- Race directions saved to: editing_vectors/")
+    print(f"- Ready for counterfactual generation!")
 
-    df = pd.read_csv(CSV_PATH)
-    latents, labels = encode_images(encoder, df, device)
-    np.save(OUTPUT_LATENTS, latents)
-    np.save(OUTPUT_LABELS, labels)
-
-    print(f"[DONE] Encoded {len(latents)} images → latents.npy and labels.npy")
+if __name__ == '__main__':
+    main()
