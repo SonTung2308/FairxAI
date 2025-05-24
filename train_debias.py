@@ -102,7 +102,7 @@ class DataAuditor:
         return corr_matrix
 
     def visualize_bias_distribution(self):
-        os.makedirs("results", exist_ok=True)
+        os.makedirs("results/plots/debiased", exist_ok=True)
         for attr in self.config.SENSITIVE_ATTRS:
             if attr not in self.df.columns:
                 logging.warning(f"[visualize_bias_distribution] Skipping {attr} (not in dataframe columns)")
@@ -110,7 +110,7 @@ class DataAuditor:
             plt.figure(figsize=(8, 5))
             sns.countplot(x=attr, data=self.df)
             plt.title(f'Phân bố thuộc tính: {attr}')
-            plt.savefig(f'results/distribution_{attr}.png')
+            plt.savefig(f'results/plots/debiased/distribution_{attr}.png')
             plt.close()
 
     def resample_and_balance(self):
@@ -426,8 +426,8 @@ def main():
     # --- Lưu artifacts và report ---
     pd.DataFrame({'y_true': y_test, 'y_pred': y_pred, 'race': sensitive_test[config.MAIN_SENSITIVE]}).to_csv('results/test_predictions_fairlearn.csv', index=False)
     pd.DataFrame({'y_true': y_true_adv, 'y_pred': y_pred_adv, 'race': group_adv}).to_csv('results/test_predictions_adv.csv', index=False)
-    plot_group_metrics(pd.DataFrame({'y_true': y_test, 'y_pred': y_pred, 'race': sensitive_test[config.MAIN_SENSITIVE]}), 'race', 'y_true', 'y_pred', 'results/group_metrics_race_fairlearn.png')
-    plot_group_metrics(pd.DataFrame({'y_true': y_true_adv, 'y_pred': y_pred_adv, 'race': group_adv}), 'race', 'y_true', 'y_pred', 'results/group_metrics_race_adv.png')
+    plot_group_metrics(pd.DataFrame({'y_true': y_test, 'y_pred': y_pred, 'race': sensitive_test[config.MAIN_SENSITIVE]}), 'race', 'y_true', 'y_pred', 'results/plots/debiased/group_metrics_race_fairlearn.png')
+    plot_group_metrics(pd.DataFrame({'y_true': y_true_adv, 'y_pred': y_pred_adv, 'race': group_adv}), 'race', 'y_true', 'y_pred', 'results/plots/debiased/group_metrics_race_adv.png')
 
     # --- MLflow tracking ---
     mlflow.log_metric('fairlearn_accuracy', acc)
@@ -440,8 +440,8 @@ def main():
     mlflow.log_metric('adv_eo_diff', eo_diff_adv)
     mlflow.log_artifact('results/test_predictions_fairlearn.csv')
     mlflow.log_artifact('results/test_predictions_adv.csv')
-    mlflow.log_artifact('results/group_metrics_race_fairlearn.png')
-    mlflow.log_artifact('results/group_metrics_race_adv.png')
+    mlflow.log_artifact('results/plots/debiased/group_metrics_race_fairlearn.png')
+    mlflow.log_artifact('results/plots/debiased/group_metrics_race_adv.png')
 
     logging.info("=== Kết thúc pipeline debiasing đa chiều với adversarial branch ===")
 
