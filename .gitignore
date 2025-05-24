@@ -5,6 +5,7 @@ checkpoints/*
 # Ignore toàn bộ nội dung bên trong data, nhưng vẫn giữ thư mục
 data/*
 !data/.gitkeep
+results/plots/
 
 # Ignore toàn bộ thư mục sau và mọi file/thu mục con của chúng
 stylegan3/
