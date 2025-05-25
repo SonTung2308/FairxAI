@@ -4,24 +4,24 @@ from datasets import load_dataset
 from tqdm import tqdm
 from PIL import Image
 
-# === Configuration ===
+# Configuration
 IMG_SIZE = (224, 224)
 OUTPUT_DIR = "data"
 IMG_DIR = os.path.join(OUTPUT_DIR, "images")
 CSV_DIR = os.path.join(OUTPUT_DIR, "splits")
 
-# === Ensure folders exist ===
+# Ensure folders exist
 os.makedirs(os.path.join(IMG_DIR, "train"), exist_ok=True)
 os.makedirs(os.path.join(IMG_DIR, "validation"), exist_ok=True)
 os.makedirs(CSV_DIR, exist_ok=True)
 
-# === Download dataset ===
-print("📥 Downloading FairFace from Hugging Face...")
+# Download dataset
+print("Downloading FairFace from Hugging Face...")
 dataset = load_dataset("HuggingFaceM4/FairFace", "0.25", trust_remote_code=True)
 
 # === Process splits ===
 for split in ["train", "validation"]:
-    print(f"\n🔄 Processing split: {split}")
+    print(f"\n Processing split: {split}")
     records = []
     split_dir = os.path.join(IMG_DIR, split)
     os.makedirs(split_dir, exist_ok=True)

@@ -678,8 +678,8 @@ def load_existing_metadata(output_dir):
 
 def main():
     parser = ArgumentParser()
-    parser.add_argument('--latent_path', type=str, default='latents/improved_latents.npy')
-    parser.add_argument('--label_path', type=str, default='latents/improved_labels.npy')
+    parser.add_argument('--latent_path', type=str, default='latents/latents.npy')
+    parser.add_argument('--label_path', type=str, default='latents/labels.npy')
     parser.add_argument('--directions_dir', type=str, default='editing_vectors')
     parser.add_argument('--output_dir', type=str, default='counterfactuals/images')
     parser.add_argument('--data_dir', type=str, default='data', help='Data directory containing train.csv')

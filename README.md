@@ -13,7 +13,6 @@ git clone https://github.com/MQuang2512/FairxAI.git
 cd FairxAI
 
 # Clone submodules
-git clone https://github.com/omertov/encoder4editing.git
 git clone https://github.com/NVlabs/stylegan3.git
 ```
 
@@ -72,18 +71,7 @@ Download the following pretrained models and place them in the `editing_vectors/
 * `age.pt`: [Download link](https://drive.google.com/drive/u/0/folders/1vEsX_B2C0JnF3bq0QTSYAds1pqEDE6C1) 
 * `gender.pt`: [Download link](https://drive.google.com/drive/u/0/folders/1vEsX_B2C0JnF3bq0QTSYAds1pqEDE6C1)
 
-### **1.7 Encode Latent Representations**
-
-```bash
-python scripts/encode_latents.py
-```
-
-This encodes each image in `data/images/train` using the `e4e` encoder and saves the latent vectors for downstream tasks.
-
----
-
-### **1.7.1 Plan Counterfactual Distribution**
-
+### **1.7 Plan Counterfactual Distribution**
 Before generating counterfactual images, you need to create a distribution plan that specifies how many counterfactuals should be generated for each group (e.g., race, gender, age) to achieve a balanced dataset. This plan is saved as a JSON file and is used in the next step.
 
 You can generate a sample planning file using a script (replace with your actual script name if different):
@@ -97,6 +85,16 @@ python scripts/plan_cf_distribution.py --input_csv data/splits/train.csv --outpu
 - Adjust the script and parameters as needed to match your fairness or balancing criteria.
 
 ---
+### **1.7.1 Encode Latent Representations**
+
+```bash
+python scripts/encode_latents.py
+```
+
+This encodes each image in `data/images/train` using the `e4e` encoder and saves the latent vectors for downstream tasks.
+
+---
+
 
 ### **1.8 Generate Counterfactuals Based on Distribution**
 
