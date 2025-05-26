@@ -1,158 +1,233 @@
 import os
-import torch
-import torch.nn.functional as F
-import pandas as pd
+import json
+import time
 import numpy as np
-from sklearn.metrics import confusion_matrix, accuracy_score, classification_report
-import seaborn as sns
+import torch
+from sklearn.metrics import accuracy_score, f1_score, confusion_matrix, classification_report, roc_auc_score
+import pandas as pd
 import matplotlib.pyplot as plt
-from utils.dataloader import FairFaceDataset, get_transforms
-from torch.utils.data import DataLoader
-from models.resnet_backbone import ResNetBackbone
-from models.classifier_head import MultiHeadClassifier
+from train_debias import FairXAIResNet  # Assuming this is your model definition
 
-def plot_confusion_matrix(y_true, y_pred, classes, title, save_path):
-    cm = confusion_matrix(y_true, y_pred)
-    plt.figure(figsize=(8, 6))
-    sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", xticklabels=classes, yticklabels=classes)
-    plt.title(title)
-    plt.xlabel("Predicted")
-    plt.ylabel("True")
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-    plt.tight_layout()
-    plt.savefig(save_path)
-    print(f"\u2705 Saved confusion matrix to {save_path}")
+# For explainability, probing, feature importance
+from lime.lime_tabular import LimeTabularExplainer
+import shap
 
-def plot_accuracy_line(results_df, save_path):
-    plt.figure(figsize=(8, 5))
-    sns.lineplot(data=results_df, x="task", y="accuracy", marker="o")
-    plt.title("Accuracy per Task")
-    plt.ylabel("Accuracy")
-    plt.xlabel("Task")
-    plt.ylim(0, 1)
-    plt.grid(True)
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-    plt.tight_layout()
-    plt.savefig(save_path)
-    print(f"\u2705 Saved accuracy line plot to {save_path}")
+# For fairness metrics
+from fairlearn.metrics import demographic_parity_difference, equalized_odds_difference, MetricFrame
 
-def plot_tradeoff(results_df, save_path):
-    plt.figure(figsize=(8, 5))
-    sns.scatterplot(data=results_df, x="accuracy", y="macro avg f1", hue="task", s=100)
-    plt.title("Trade-off: Accuracy vs Macro F1")
-    plt.xlabel("Accuracy")
-    plt.ylabel("Macro F1-score")
-    plt.xlim(0, 1)
-    plt.ylim(0, 1)
-    plt.grid(True)
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-    plt.tight_layout()
-    plt.savefig(save_path)
-    print(f"\u2705 Saved accuracy vs F1 trade-off plot to {save_path}")
+# Paths to models
+ORIGINAL_CKPT = 'checkpoints/model.pth'
+DEBIASED_CKPT = 'checkpoints/debiased/d_model.pth'
 
-def evaluate_per_class(val_csv, model_name="resnet50", label_type="race_7c", results=[]):
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+# Results folders
+RESULTS_DIR = 'results'
+os.makedirs(f'{RESULTS_DIR}/original', exist_ok=True)
+os.makedirs(f'{RESULTS_DIR}/debiased', exist_ok=True)
 
-    # Load checkpoint of debiased model
-    checkpoint = {
-        "backbone": torch.load("checkpoints/debiased/debiased_backbone.pth", map_location=device),
-        "head": torch.load("checkpoints/debiased/debiased_head.pth", map_location=device),
-        "label_maps": pd.read_csv("data/splits/train.csv").pipe(lambda df: {
-            "race_7c": {v: i for i, v in enumerate(sorted(df["race_7c"].dropna().unique()))},
-            "gender": {v: i for i, v in enumerate(sorted(df["gender"].dropna().unique()))},
-            "age": {v: i for i, v in enumerate(sorted(df["age"].dropna().unique()))},
-        })
+# --- Load your dataset(s)
+EVAL_CSV = 'data/splits/validation.csv'
+data = pd.read_csv(EVAL_CSV)
+
+# Edit here to match your data
+IMAGE_COL = 'file'
+LABEL_COL = 'race_7c'
+SENSITIVE_ATTRS = ['race_7c', 'gender', 'age_group']  # Modify as needed
+
+# --- Model Loading
+def load_model(ckpt_path, device='cuda'):
+    model = FairXAIResNet(num_classes=7).to(device)
+    state = torch.load(ckpt_path, map_location=device)
+    if 'state_dict' in state:
+        model.load_state_dict(state['state_dict']) 
+    else:
+        model.load_state_dict(state)
+    model.eval()
+    return model
+
+# --- Inference function
+def infer(model, dataloader, device='cuda'):
+    preds, labels, attrs = [], [], []
+    for batch in dataloader:
+        imgs, lbls, attr = batch['img'].to(device), batch['label'].to(device), batch['attrs']
+        with torch.no_grad():
+            output = model(imgs)
+            pred = output.argmax(dim=1).cpu().numpy()
+            preds.append(pred)
+            labels.append(lbls.cpu().numpy())
+            attrs.append(attr)
+    return np.concatenate(preds), np.concatenate(labels), np.concatenate(attrs, axis=0)
+
+# --- Fairness & Bias Assessment
+def compute_fairness_metrics(y_true, y_pred, sensitive_attrs, save_path):
+    res = {}
+    for attr in sensitive_attrs:
+        group = data[attr]
+        # Demographic Parity Difference
+        dpd = demographic_parity_difference(y_true, y_pred, sensitive_features=group)
+        # Equalized Odds
+        eod = equalized_odds_difference(y_true, y_pred, sensitive_features=group)
+        res[attr] = {'demographic_parity_difference': float(dpd),
+                     'equalized_odds_difference': float(eod)}
+    with open(save_path, 'w') as f:
+        json.dump(res, f, indent=2)
+    print(f'[LOG] Saved fairness metrics to {save_path}')
+    return res
+
+# --- Stereotyping Assessment (Stub for CrowS-Pairs, StereoSet, WinoGender)
+def stereotype_benchmark_stub(model, save_path):
+    # In practice, use official loaders for these datasets and compute metrics
+    result = {
+        "StereoSet": {"intrasentence_score": None, "intersentence_score": None, "overall_score": None},
+        "CrowS-Pairs": {"bias_score": None},
+        "WinoGender": {"F1": None, "Explicit_Bias": None, "Implicit_Bias": None}
     }
-    label_maps = checkpoint["label_maps"]
-    race_classes = len(label_maps["race_7c"])
-    gender_classes = len(label_maps["gender"])
-    age_classes = len(label_maps["age"])
+    with open(save_path, 'w') as f:
+        json.dump(result, f, indent=2)
+    print(f"[LOG] Stereotype assessment stub saved to {save_path}")
+    return result
 
-    # Dataset & loader
-    dataset = FairFaceDataset(val_csv,
-                              transform=get_transforms(train=False),
-                              label_maps=label_maps,
-                              label_type=label_type)
-    loader = DataLoader(dataset, batch_size=64, shuffle=False)
+# --- Representation Bias (Per-group Acc)
+def group_accuracy(y_true, y_pred, group, save_path):
+    frame = MetricFrame(metrics=accuracy_score, y_true=y_true, y_pred=y_pred, sensitive_features=group)
+    per_group_acc = frame.by_group
+    with open(save_path, 'w') as f:
+        json.dump(per_group_acc.to_dict(), f, indent=2)
+    print(f"[LOG] Group accuracy by {group.name} saved to {save_path}")
+    return per_group_acc
 
-    # Build model
-    backbone = ResNetBackbone(model_name=model_name, pretrained=False).to(device)
-    head = MultiHeadClassifier(
-        input_dim=backbone.output_dim,
-        num_race_classes=race_classes,
-        num_gender_classes=gender_classes,
-        num_age_classes=age_classes
-    ).to(device)
+# --- Downstream Task Performance
+def task_performance(y_true, y_pred, save_path):
+    acc = accuracy_score(y_true, y_pred)
+    f1 = f1_score(y_true, y_pred, average='weighted')
+    report = classification_report(y_true, y_pred, output_dict=True)
+    with open(save_path, 'w') as f:
+        json.dump({'accuracy': acc, 'f1_score': f1, 'report': report}, f, indent=2)
+    print(f"[LOG] Task performance metrics saved to {save_path}")
+    return acc, f1, report
 
-    backbone.load_state_dict(checkpoint["backbone"])
-    head.load_state_dict(checkpoint["head"])
+# --- Robustness (Stub: OOD and Adversarial evaluation)
+def robustness_stub(model, save_path):
+    # Plug in real OOD/adv benchmarks here
+    result = {
+        "OOD_accuracy": None,
+        "Adversarial_accuracy": None,
+    }
+    with open(save_path, 'w') as f:
+        json.dump(result, f, indent=2)
+    print(f"[LOG] Robustness stub saved to {save_path}")
+    return result
 
-    backbone.eval()
-    head.eval()
+# --- Efficiency (Inference time, memory)
+def efficiency_benchmark(model, dataloader, device='cuda', save_path=None):
+    times = []
+    mems = []
+    for batch in dataloader:
+        imgs = batch['img'].to(device)
+        torch.cuda.synchronize()
+        start = time.time()
+        with torch.no_grad():
+            output = model(imgs)
+        torch.cuda.synchronize()
+        end = time.time()
+        times.append(end - start)
+        mems.append(torch.cuda.max_memory_allocated(device))
+    stats = {
+        "inference_time_mean": np.mean(times),
+        "inference_time_std": np.std(times),
+        "memory_usage_max": np.max(mems)
+    }
+    if save_path:
+        with open(save_path, 'w') as f:
+            json.dump(stats, f, indent=2)
+    print(f"[LOG] Efficiency stats saved to {save_path}")
+    return stats
 
-    all_preds, all_labels = [], []
+# --- Interpretability & Explainability (LIME/SHAP)
+def interpretability_analysis(model, X, save_path):
+    explainer = LimeTabularExplainer(X, mode="classification")
+    exp = explainer.explain_instance(X[0], model.predict_proba)
+    exp.save_to_file(save_path)
+    print(f"[LOG] LIME explanation saved to {save_path}")
 
-    with torch.no_grad():
-        for images, labels in loader:
-            images = images.to(device)
-            labels = labels.to(device)
+# --- Multi-metric Comparison & Plotting
+def compare_and_plot(orig_metrics, debiased_metrics, plot_path):
+    categories = list(orig_metrics.keys())
+    orig = [orig_metrics[categories[0]]['accuracy'], orig_metrics[categories[0]]['f1_score']]
+    debiased = [debiased_metrics[categories[0]]['accuracy'], debiased_metrics[categories[0]]['f1_score']]
+    labels = ['Accuracy', 'F1-score']
+    x = np.arange(len(labels))
+    plt.figure(figsize=(8, 5))
+    plt.bar(x-0.2, orig, width=0.4, label='Original')
+    plt.bar(x+0.2, debiased, width=0.4, label='Debiased')
+    plt.xticks(x, labels)
+    plt.ylabel('Score')
+    plt.title('Model Performance Comparison')
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(plot_path)
+    plt.close()
+    print(f"[LOG] Plot saved to {plot_path}")
 
-            features = backbone(images)
-            race_logits, gender_logits, age_logits = head(features)
+# --- Main pipeline
+def main():
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
 
-            if label_type.startswith("race"):
-                preds = race_logits.argmax(dim=1)
-            elif label_type == "gender":
-                preds = gender_logits.argmax(dim=1)
-            elif label_type == "age":
-                preds = age_logits.argmax(dim=1)
-            else:
-                raise ValueError(f"Invalid label_type: {label_type}")
+    # 1. Load models
+    model_orig = load_model(ORIGINAL_CKPT, device)
+    model_debiased = load_model(DEBIASED_CKPT, device)
+    
+    # 2. Prepare dataloader (adapt to your project)
+    from utils.dataloader import FairFaceDataset, get_transforms
+    ds = FairFaceDataset(EVAL_CSV, img_dir='data/images/validation', transform=get_transforms('val'))
+    dl = torch.utils.data.DataLoader(ds, batch_size=64, shuffle=False)
 
-            all_preds.extend(preds.cpu().numpy())
-            all_labels.extend(labels.cpu().numpy())
-
-    # Decode class names
-    label_map = label_maps[label_type]
-    inverse_map = {v: k for k, v in label_map.items()}
-    readable_labels = [str(inverse_map[i]) for i in sorted(inverse_map)]
-
-    # Metrics
-    acc = accuracy_score(all_labels, all_preds)
-    clf_report = classification_report(all_labels, all_preds, target_names=readable_labels, output_dict=True)
-    print(f"\n\U0001F4CA Classification Report ({label_type}):\n")
-    print(classification_report(all_labels, all_preds, target_names=readable_labels))
-    print(f"\u2705 Overall Accuracy: {acc * 100:.2f}%")
-
-    # Append result
-    results.append({
-        "task": label_type,
-        "accuracy": acc,
-        "macro avg f1": clf_report["macro avg"]["f1-score"],
-        "macro avg precision": clf_report["macro avg"]["precision"],
-        "macro avg recall": clf_report["macro avg"]["recall"]
-    })
-
-    # Confusion Matrix
-    os.makedirs("results/plots/debiased", exist_ok=True)
-    plot_confusion_matrix(all_labels, all_preds, classes=readable_labels,
-                          title=f"Confusion Matrix: {label_type}",
-                          save_path=f"results/plots/debiased/cm_{label_type}.png")
-
-    return results
+    # 3. Inference
+    y_pred_orig, y_true, attrs = infer(model_orig, dl, device)
+    y_pred_debiased, _, _ = infer(model_debiased, dl, device)
+    
+    # 4. Save predictions for reference
+    np.save(f'{RESULTS_DIR}/original/pred.npy', y_pred_orig)
+    np.save(f'{RESULTS_DIR}/debiased/pred.npy', y_pred_debiased)
+    np.save(f'{RESULTS_DIR}/y_true.npy', y_true)
+    pd.DataFrame(attrs, columns=SENSITIVE_ATTRS).to_csv(f'{RESULTS_DIR}/attrs.csv', index=False)
+    
+    # 5. Fairness metrics
+    fairness_orig = compute_fairness_metrics(y_true, y_pred_orig, SENSITIVE_ATTRS, f'{RESULTS_DIR}/original/fairness.json')
+    fairness_debiased = compute_fairness_metrics(y_true, y_pred_debiased, SENSITIVE_ATTRS, f'{RESULTS_DIR}/debiased/fairness.json')
+    
+    # 6. Stereotype assessment (stub)
+    stereotype_benchmark_stub(model_orig, f'{RESULTS_DIR}/original/stereotype.json')
+    stereotype_benchmark_stub(model_debiased, f'{RESULTS_DIR}/debiased/stereotype.json')
+    
+    # 7. Representation bias
+    for attr in SENSITIVE_ATTRS:
+        group_accuracy(y_true, y_pred_orig, pd.Series(attrs[:, SENSITIVE_ATTRS.index(attr)], name=attr),
+                       f'{RESULTS_DIR}/original/group_acc_{attr}.json')
+        group_accuracy(y_true, y_pred_debiased, pd.Series(attrs[:, SENSITIVE_ATTRS.index(attr)], name=attr),
+                       f'{RESULTS_DIR}/debiased/group_acc_{attr}.json')
+    
+    # 8. Task performance
+    acc_orig, f1_orig, report_orig = task_performance(y_true, y_pred_orig, f'{RESULTS_DIR}/original/task_perf.json')
+    acc_deb, f1_deb, report_deb = task_performance(y_true, y_pred_debiased, f'{RESULTS_DIR}/debiased/task_perf.json')
+    
+    # 9. Robustness (stub)
+    robustness_stub(model_orig, f'{RESULTS_DIR}/original/robustness.json')
+    robustness_stub(model_debiased, f'{RESULTS_DIR}/debiased/robustness.json')
+    
+    # 10. Efficiency
+    efficiency_benchmark(model_orig, dl, device, f'{RESULTS_DIR}/original/efficiency.json')
+    efficiency_benchmark(model_debiased, dl, device, f'{RESULTS_DIR}/debiased/efficiency.json')
+    
+    # 11. Interpretability (optional, can be run on a subset)
+    # interpretability_analysis(model_orig, X_sample, f'{RESULTS_DIR}/original/lime.html')
+    # interpretability_analysis(model_debiased, X_sample, f'{RESULTS_DIR}/debiased/lime.html')
+    
+    # 12. Summary plot
+    orig_metrics = {'orig': {'accuracy': acc_orig, 'f1_score': f1_orig}}
+    deb_metrics = {'deb': {'accuracy': acc_deb, 'f1_score': f1_deb}}
+    compare_and_plot(orig_metrics, deb_metrics, f'{RESULTS_DIR}/comparison.png')
+    
+    print("[LOG] Evaluation pipeline finished.")
 
 if __name__ == "__main__":
-    all_results = []
-    all_results = evaluate_per_class("data/splits/validation.csv", model_name="resnet50", label_type="race_7c", results=all_results)
-    all_results = evaluate_per_class("data/splits/validation.csv", model_name="resnet50", label_type="gender", results=all_results)
-    all_results = evaluate_per_class("data/splits/validation.csv", model_name="resnet50", label_type="age", results=all_results)
-
-    # Save CSV
-    df = pd.DataFrame(all_results)
-    os.makedirs("results", exist_ok=True)
-    df.to_csv("results/debiased_entropy.csv", index=False)
-    print("\n\U0001F4BE Saved evaluation results to results/debiased_entropy.csv")
-
-    # Save plots
-    plot_accuracy_line(df, save_path="results/plots/debiased/accuracy_lineplot.png")
-    plot_tradeoff(df, save_path="results/plots/debiased/tradeoff_accuracy_vs_f1.png")
+    main()
