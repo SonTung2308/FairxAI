@@ -5,11 +5,13 @@ import numpy as np
 import pandas as pd
 from PIL import Image
 from tqdm import tqdm
+import json
 from torchvision import transforms
 import time
 from argparse import ArgumentParser
 from sklearn.preprocessing import StandardScaler
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
+import signal
 
 # Setup paths
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
@@ -180,7 +182,7 @@ class BinaryRaceDirectionTrainer:
                     direction, separation = self._train_layer_direction(X_layer, y_binary, class1, class2)
                     
                     if separation > best_separation:
-                        best_separation = separation;
+                        best_separation = separation
                         best_direction = direction
             
             return best_direction if best_separation > 0.1 else None
@@ -276,7 +278,7 @@ class BinaryRaceDirectionTrainer:
         torch.save(ensemble_tensor, save_path)
         print(f"✅ Saved ensemble race direction")
 
-def encode_images_with_improved_projection(df, projector, trainer, device, img_dir='data/images/train', num_samples=None):
+def encode_images_with_improved_projection(df, projector, trainer, device, img_dir='data/images/train', num_samples=None, mapping_save_path=None):
     """Encode images with improved projection and immediate direction training"""
     transform_func = transforms.Compose([
         transforms.Resize((1024, 1024)),
@@ -286,6 +288,7 @@ def encode_images_with_improved_projection(df, projector, trainer, device, img_d
     
     latents = []
     labels = []
+    mapping_records =  []
     
     # Use subset of data if num_samples is specified
     if num_samples is not None:
@@ -293,8 +296,8 @@ def encode_images_with_improved_projection(df, projector, trainer, device, img_d
     print(f"Projecting {len(df)} images with improved method...")
 
     # Reduce projection iterations for speed
-    projection_iters_stage1 = 100  # Reduce from 500
-    projection_iters_stage2 = 100  # Reduce from 500
+    projection_iters_stage1 = 100
+    projection_iters_stage2 = 100
 
     for idx, row in tqdm(df.iterrows(), total=len(df), desc="Projecting to W-space"):
         try:
@@ -312,10 +315,17 @@ def encode_images_with_improved_projection(df, projector, trainer, device, img_d
             w = projector.project_multistage(img_tensor, verbose=(idx == 0), 
                                              iters_stage1=projection_iters_stage1, 
                                              iters_stage2=projection_iters_stage2)
-
-            latents.append(w.cpu().numpy())
+            # CHUẨN HÓA latent về (16, 512)
+            w_np = w.detach().cpu().numpy()
+            if w_np.shape[0] == 1:
+                w_np = w_np[0]
+            latents.append(w_np)
             labels.append(int(label))
-
+            mapping_records.append({
+                'latent_idx': len(latents) - 1,
+                'file': row['file'],
+                'train_csv_index': row.name
+            })
         except Exception as e:
             print(f"[WARN] Failed to project {img_path}: {e}")
             continue
@@ -323,7 +333,7 @@ def encode_images_with_improved_projection(df, projector, trainer, device, img_d
     if not latents:
         raise ValueError("No images were successfully encoded!")
 
-    latents_array = np.vstack(latents)
+    latents_array = np.stack(latents, axis=0)   # (N, 16, 512)
     labels_array = np.array(labels)
 
     # Immediately train directions on the encoded latents
@@ -331,25 +341,211 @@ def encode_images_with_improved_projection(df, projector, trainer, device, img_d
     directions_saved = trainer.train_pairwise_directions(latents_array, labels_array, "editing_vectors")
     print(f"[INFO] Successfully trained {directions_saved} race directions")
 
+    if mapping_save_path and mapping_records:
+        mapping_df = pd.DataFrame(mapping_records)
+        mapping_df.to_csv(mapping_save_path, index=False)
+        print(f"[INFO] Saved latent mapping to {mapping_save_path}")
+
     return latents_array, labels_array
+
+
+def resume_encode_images(
+    df,
+    projector,
+    device,
+    img_dir='data/images/train',
+    out_latents='latents/latents.npy',
+    out_labels='latents/labels.npy',
+    out_mapping='latents/latent_mapping.csv',
+    checkpoint_dir='latents',
+    checkpoint_step=100,
+):
+    """Resume-enabled encoding with proper checkpoint handling"""
+    
+    import signal
+
+    os.makedirs(checkpoint_dir, exist_ok=True)
+    latents_ckpt = os.path.join(checkpoint_dir, 'latents_checkpoint.npy')
+    labels_ckpt = os.path.join(checkpoint_dir, 'labels_checkpoint.npy')
+    mapping_ckpt = os.path.join(checkpoint_dir, 'latent_mapping_checkpoint.csv')
+    
+    latents, labels, mapping_records = [], [], []
+    start_idx = 0
+
+    # Resume logic - load existing checkpoints
+    if os.path.exists(latents_ckpt) and os.path.exists(labels_ckpt) and os.path.exists(mapping_ckpt):
+        try:
+            latents_data = np.load(latents_ckpt, allow_pickle=True)
+            labels_data = np.load(labels_ckpt, allow_pickle=True)
+            mapping_df = pd.read_csv(mapping_ckpt)
+            
+            # CHUẨN HÓA lại latent
+            latents = []
+            for arr in latents_data:
+                arr = np.array(arr)
+                if arr.ndim == 3 and arr.shape[0] == 1:
+                    arr = arr[0]
+                latents.append(arr)
+            labels = labels_data.tolist() if labels_data.size > 0 else []
+            mapping_records = mapping_df.to_dict('records') if not mapping_df.empty else []
+            start_idx = len(latents)
+            print(f"[INFO] Resuming from checkpoint at index {start_idx}")
+            print(f"[INFO] Loaded {len(latents)} existing latents, {len(labels)} labels")
+        except Exception as e:
+            print(f"[WARN] Error loading checkpoint: {e}. Starting fresh.")
+            latents, labels, mapping_records = [], [], []
+            start_idx = 0
+
+    transform_func = transforms.Compose([
+        transforms.Resize((1024, 1024)),
+        transforms.ToTensor(),
+        transforms.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5])
+    ])
+
+    global global_latents, global_labels, global_mapping_records
+    global_latents = latents
+    global_labels = labels  
+    global_mapping_records = mapping_records
+
+    def save_checkpoint_on_sigint(signal_received, frame):
+        """Signal handler for Ctrl+C - saves current progress"""
+        print("\n[INFO] Ctrl+C detected! Saving checkpoint before exit...")
+        try:
+            if global_latents:
+                # CHUẨN HÓA
+                latents_fixed = []
+                for arr in global_latents:
+                    arr = np.array(arr)
+                    if arr.ndim == 3 and arr.shape[0] == 1:
+                        arr = arr[0]
+                    latents_fixed.append(arr)
+                latents_arr = np.stack(latents_fixed, axis=0)
+                np.save(latents_ckpt, latents_arr)
+                print(f"[INFO] Saved {latents_arr.shape[0]} latents to checkpoint")
+            if global_labels:
+                np.save(labels_ckpt, np.array(global_labels))
+                print(f"[INFO] Saved {len(global_labels)} labels to checkpoint")
+            if global_mapping_records:
+                pd.DataFrame(global_mapping_records).to_csv(mapping_ckpt, index=False)
+                print(f"[INFO] Saved {len(global_mapping_records)} mapping records to checkpoint")
+            print(f"[INFO] Checkpoint saved at {len(global_latents)} images. Exiting safely!")
+        except Exception as e:
+            print(f"[ERROR] Failed to save checkpoint on exit: {e}")
+        exit(0)
+
+    signal.signal(signal.SIGINT, save_checkpoint_on_sigint)
+
+    total = len(df)
+    processed_count = 0
+    
+    for idx in tqdm(range(start_idx, total), desc="Projecting to W-space", initial=start_idx, total=total):
+        try:
+            row = df.iloc[idx]
+            
+            img_path = os.path.join(img_dir, os.path.basename(row['file']))
+            if not os.path.exists(img_path):
+                print(f"[WARN] Missing image: {img_path}")
+                continue
+
+            label = row['race_7c']
+            img = Image.open(img_path).convert('RGB')
+            img_tensor = transform_func(img).unsqueeze(0).to(device)
+            
+            w = projector.project_multistage(
+                img_tensor, 
+                verbose=(idx == start_idx), 
+                iters_stage1=100, 
+                iters_stage2=100
+            )
+
+            # CHUẨN HÓA latent về (16,512)
+            w_np = w.detach().cpu().numpy()
+            if w_np.shape[0] == 1:
+                w_np = w_np[0]
+            latents.append(w_np)
+            labels.append(int(label))
+            mapping_records.append({
+                'latent_idx': len(latents) - 1,
+                'file': row['file'],
+                'train_csv_index': row.name
+            })
+            
+            # Update global variables for signal handler
+            global_latents = latents
+            global_labels = labels
+            global_mapping_records = mapping_records
+            
+            processed_count += 1
+
+            # Save checkpoint every checkpoint_step images OR at the end
+            if (processed_count % checkpoint_step == 0) or (idx == total - 1):
+                try:
+                    if latents:
+                        latents_fixed = []
+                        for arr in latents:
+                            arr = np.array(arr)
+                            if arr.ndim == 3 and arr.shape[0] == 1:
+                                arr = arr[0]
+                            latents_fixed.append(arr)
+                        latents_arr = np.stack(latents_fixed, axis=0)
+                        np.save(latents_ckpt, latents_arr)
+                        np.save(labels_ckpt, np.array(labels))
+                        pd.DataFrame(mapping_records).to_csv(mapping_ckpt, index=False)
+                        print(f"[INFO] Checkpoint saved at index {idx + 1} ({latents_arr.shape[0]} total images)")
+                except Exception as e:
+                    print(f"[ERROR] Failed to save checkpoint: {e}")
+
+        except Exception as e:
+            print(f"[WARN] Failed to project image at index {idx}: {e}")
+            continue
+
+    # Save final results
+    try:
+        if latents:
+            os.makedirs(os.path.dirname(out_latents), exist_ok=True)
+            os.makedirs(os.path.dirname(out_labels), exist_ok=True) 
+            os.makedirs(os.path.dirname(out_mapping), exist_ok=True)
+            
+            latents_fixed = []
+            for arr in latents:
+                arr = np.array(arr)
+                if arr.ndim == 3 and arr.shape[0] == 1:
+                    arr = arr[0]
+                latents_fixed.append(arr)
+            latents_arr = np.stack(latents_fixed, axis=0)
+            np.save(latents_ckpt, latents_arr)
+            np.save(out_latents, latents_arr)
+            print(f"[INFO] Saved {latents_arr.shape[0]} latents to file")
+            np.save(out_labels, np.array(labels))
+            pd.DataFrame(mapping_records).to_csv(out_mapping, index=False)
+            
+            print(f"[DONE] Successfully encoded {len(latents)} images.")
+            print(f"Latents saved to: {out_latents}")
+            print(f"Labels saved to: {out_labels}")
+            print(f"Mapping saved to: {out_mapping}")
+        else:
+            print("[WARN] No images were successfully encoded!")
+    except Exception as e:
+        print(f"[ERROR] Failed to save final results: {e}")
 
 def main():
     parser = ArgumentParser()
     parser.add_argument('--csv', type=str, default='data/splits/train.csv')
     parser.add_argument('--out_latents', type=str, default='latents/latents.npy')
     parser.add_argument('--out_labels', type=str, default='latents/labels.npy')
+    parser.add_argument('--out_mapping', type=str, default='latents/latent_mapping.csv', help='Output latent mapping CSV')
     parser.add_argument('--device', type=str, default='cuda')
     parser.add_argument('--stylegan_weights', type=str, default='pretrained/stylegan3-t-ffhq-1024x1024.pkl')
     parser.add_argument('--num_samples', type=int, default=None, help='Number of samples to process (set to None to use all)')
     parser.add_argument('--img_dir', type=str, default='data/images/train', help='Directory containing images')
+    parser.add_argument('--resume', action='store_true', help='Resume encoding (continue from checkpoint)')
+    parser.add_argument('--checkpoint_step', type=int, default=50, help='Save checkpoint every N images')
     args = parser.parse_args()
 
-    # Setup
     os.makedirs(os.path.dirname(args.out_latents), exist_ok=True)
     os.environ["CUDA_VISIBLE_DEVICES"] = "1"
     device = torch.device(args.device)
 
-    # Load data
     print(f"[INFO] Loading dataset from {args.csv}")
     df = pd.read_csv(args.csv).drop_duplicates(subset='file')
     
@@ -373,50 +569,60 @@ def main():
     
     # --- Select only as many images as needed for CF plan ---
     cf_plan_path = 'results/cf_planning/cf_generation_plan.json'
+    sampling_strategy = None
     if os.path.exists(cf_plan_path):
-        import json
         with open(cf_plan_path, 'r') as f:
             cf_plan = json.load(f)
-        needed_per_race = {v['race_id']: v['needed_cf_total'] for k, v in cf_plan['cf_plan'].items()}
-        cf_per_image = list(cf_plan['cf_plan'].values())[0]['cf_per_image']
-        # For each race, sample ceil(needed_cf_total / cf_per_image) images
+        sampling_strategy = cf_plan['sampling_strategy']
+
+    # Build sampled dataframe
+    if sampling_strategy is not None:
         selected_dfs = []
-        for race_id, needed in needed_per_race.items():
-            n_images = int(np.ceil(needed / cf_per_image))
+        for race_name, n_samples in sampling_strategy.items():
+            # Map race name to race id, hoặc đọc ngược từ cf_plan['cf_plan'][race_name]['race_id']
+            race_id = cf_plan['cf_plan'][race_name]['race_id']
             race_df = df[df['race_7c'] == race_id]
             if len(race_df) > 0:
-                sampled = race_df.sample(min(len(race_df), n_images), random_state=42)
+                sampled = race_df.sample(min(len(race_df), n_samples), random_state=42)
                 selected_dfs.append(sampled)
         if selected_dfs:
             df = pd.concat(selected_dfs, ignore_index=True)
             df = df.sample(frac=1, random_state=42).reset_index(drop=True)
-        print(f"[INFO] Selected {len(df)} images to match CF plan (per race group)")
+        print(f"[INFO] Selected {len(df)} images to match sampling_strategy in CF plan.")
     else:
         print("[WARN] CF plan not found, using all data or --num_samples if set.")
-    # --- End selection for CF plan ---
     
     # Load StyleGAN3 generator
+    print("[INFO] Starting improved projection with resume and checkpointing...")
     G = load_stylegan_generator(args.stylegan_weights, device)
-    
-    # Setup improved projector and direction trainer
     projector = ImprovedStyleGAN3Projector(G, device)
     trainer = BinaryRaceDirectionTrainer(device)
-    
-    # Encode images and train directions
-    print("[INFO] Starting improved projection and direction training...")
-    latents, labels = encode_images_with_improved_projection(
-        df, projector, trainer, device, img_dir=args.img_dir
+
+    # Use resume_encode_images for all encoding (with or without resume)
+    resume_encode_images(
+        df,
+        projector,
+        device,
+        img_dir=args.img_dir,
+        out_latents=args.out_latents,
+        out_labels=args.out_labels,
+        out_mapping=args.out_mapping,
+        checkpoint_dir='latents',
+        checkpoint_step=args.checkpoint_step
     )
-    
-    # Save results
-    print(f"[INFO] Saving {len(latents)} latent codes to {args.out_latents}")
-    np.save(args.out_latents, latents)
-    np.save(args.out_labels, labels)
-    
-    print(f"[DONE] Improved encoding complete!")
-    print(f"- Latent codes: {latents.shape}")
-    print(f"- Race directions saved to: editing_vectors/")
-    print(f"- Ready for counterfactual generation!")
+
+    # Train directions after encoding is complete
+    if os.path.exists(args.out_latents) and os.path.exists(args.out_labels):
+        print("[INFO] Loading latent codes for direction training...")
+        latents = np.load(args.out_latents)
+        labels = np.load(args.out_labels)
+        print(f"[INFO] Latents shape: {latents.shape}, Labels shape: {labels.shape}")
+        print("[INFO] Training directions from saved latent codes...")
+        trainer.train_pairwise_directions(latents, labels, "editing_vectors")
+    else:
+        print("[WARN] No latent codes found to train directions on.")
+
+    print(f"[DONE] All encoding/checkpoint/train done!")
 
 if __name__ == '__main__':
     main()

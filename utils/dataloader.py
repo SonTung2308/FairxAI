@@ -50,9 +50,28 @@ class FairFaceDataset(Dataset):
 
         raw_label = row[self.label_type]
         label = _safe_label(raw_label, self.label_maps[self.label_type])
-        demo_label = _safe_label(row['race'], self.label_maps['race'])   # add this line
+        # Đảm bảo group order: [race_7c, gender, age_group]
+        group_race_7c = _safe_label(row['race_7c'], self.label_maps['race_7c'])
+        group_gender = _safe_label(row['gender'], self.label_maps['gender'])
+        # Với age_group: nếu file CSV có cột age_group, dùng luôn; nếu không, convert từ age
+        # Ví dụ:
+        # group_age = _safe_label(row['age_group'], self.label_maps['age_group'])
+        # Nếu chỉ có số tuổi, phải mapping sang group
+        group_age = 0
+        if 'age_group' in self.df.columns:
+            group_age = _safe_label(row['age_group'], self.label_maps['age_group'])
+        else:
+            # Chuyển số sang group
+            age_map = [(0,2),(3,9),(10,19),(20,29),(30,39),(40,49),(50,59),(60,69),(70,200)]
+            age_label = int(row['age'])
+            for i, (low, high) in enumerate(age_map):
+                if low <= age_label <= high:
+                    group_age = i
+                    break
+        # Trả về mảng group đủ 3 attribute!
+        group_attrs = np.array([group_race_7c, group_gender, group_age], dtype=np.int64)
 
-        return image, torch.tensor(label), torch.tensor(demo_label)
+        return image, torch.tensor(label), group_attrs
 
 class CFPairDataset(Dataset):
     """
@@ -99,8 +118,8 @@ class CFPairDataset(Dataset):
             cf_img = self.transform(image=cf_img)["image"]
         y_orig = self.label_maps[self.label_type][row_orig[self.label_type]]
         y_cf = self.label_maps[self.label_type][row_cf[self.label_type]]
-        demo_orig = self.label_maps['race'][row_orig['race']]
-        demo_cf = self.label_maps['race'][row_cf['race']]
+        demo_orig = self.label_maps['race_7c'][row_orig['race_7c']]
+        demo_cf = self.label_maps['race_7c'][row_cf['race_7c']]
         return orig_img, torch.tensor(y_orig), torch.tensor(demo_orig), cf_img, torch.tensor(y_cf), torch.tensor(demo_cf)
 
 def get_transforms(img_size=224, train=True):
@@ -132,7 +151,7 @@ def get_cf_pair_loader(csv_file, label_maps, label_type, img_root="data", batch_
     return loader
 
 LABEL_MAPS = {
-    "race": {0:0, 1:1, 2:2, 3:3, 4:4, 5:5, 6:6},
+    "race_7c": {0:0, 1:1, 2:2, 3:3, 4:4, 5:5, 6:6},
     "gender": {0:0, 1:1},
     "age_group": {"0-2":0, "3-9":1, "10-19":2, "20-29":3, "30-39":4, "40-49":5, "50-59":6, "60-69":7, "70+":8}
 }

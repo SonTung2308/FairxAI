@@ -1,22 +1,3 @@
-#!/usr/bin/env python3
-"""
-Counterfactual Image Generation Planning Script
-
-This script analyzes the demographic distribution of the FairFace training dataset
-and provides strategic recommendations for generating counterfactual images to
-improve dataset balance and fairness.
-
-Key Features:
-- Demographic distribution analysis (race, gender, age)
-- Counterfactual generation planning (5-66 CFs per image)
-- Sampling strategy optimization
-- Visual distribution reports
-- CSV output for generation planning
-
-Author: AI Assistant
-Date: 2024
-"""
-
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
