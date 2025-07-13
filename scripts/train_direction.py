@@ -1,344 +1,282 @@
 import os
+import json
 import torch
 import numpy as np
-from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
+from tqdm import tqdm
 from sklearn.preprocessing import StandardScaler
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import classification_report, accuracy_score
-from sklearn.svm import SVC
-import argparse
+from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
+from sklearn.model_selection import StratifiedShuffleSplit
+import multiprocessing as mp
+from functools import partial
+import warnings
+warnings.filterwarnings('ignore')
 
-def train_multiclass_direction(X, y, method='lda'):
-    """Train direction vector for multi-class separation"""
-    
-    # Standardize features for better performance
-    scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(X)
-    
-    if method == 'lda':
-        # Use LDA with multiple components
-        n_components = min(len(np.unique(y)) - 1, X.shape[1])
-        lda = LinearDiscriminantAnalysis(n_components=n_components)
-        lda.fit(X_scaled, y)
+class BinaryRaceDirectionTrainer:
+    """Train specific binary directions for better race separation with resume support - OPTIMIZED VERSION"""
+    def __init__(self, device, checkpoint_path='editing_vectors/checkpoint.json', 
+                 max_samples_per_class=5000, n_jobs=-1, layer_sampling_ratio=0.3):
+        self.device = torch.device(device)
+        self.checkpoint_path = checkpoint_path
+        self.max_samples_per_class = max_samples_per_class  # Giới hạn samples để tăng tốc
+        self.n_jobs = n_jobs if n_jobs > 0 else mp.cpu_count()
+        self.layer_sampling_ratio = layer_sampling_ratio  # Chỉ test 30% layers
+        self.race_names = {
+            0: "White", 1: "Black", 2: "Latino", 3: "East_Asian",
+            4: "Southeast_Asian", 5: "Indian", 6: "Middle_Eastern"
+        }
+        if os.path.exists(self.checkpoint_path):
+            with open(self.checkpoint_path, 'r') as f:
+                self.resume = json.load(f)
+        else:
+            self.resume = {'completed_pairs': []}
+            os.makedirs(os.path.dirname(self.checkpoint_path), exist_ok=True)
+
+    def _smart_subsample(self, latents, labels, class1, class2):
+        """Smart subsampling để giảm data size mà vẫn giữ tính đại diện"""
+        mask = (labels == class1) | (labels == class2)
+        X_binary = latents[mask]
+        y_binary = labels[mask]
         
-        # Get the first (most discriminative) direction
-        direction = lda.coef_[0] if lda.coef_.ndim > 1 else lda.coef_
+        # Nếu data nhỏ thì không cần subsample
+        if len(X_binary) <= self.max_samples_per_class * 2:
+            return X_binary, y_binary
+            
+        # Stratified sampling để giữ tỷ lệ giữa các class
+        sss = StratifiedShuffleSplit(n_splits=1, 
+                                   train_size=min(len(X_binary), self.max_samples_per_class * 2),
+                                   random_state=42)
+        train_idx, _ = next(sss.split(X_binary, y_binary))
+        return X_binary[train_idx], y_binary[train_idx]
+
+    def train_pairwise_directions(self, latents: np.ndarray, labels: np.ndarray, output_dir='editing_vectors') -> int:
+        os.makedirs(output_dir, exist_ok=True)
+        important_pairs = [
+            (0, 1, "White_to_Black"),
+            (0, 2, "White_to_Latino"),
+            (0, 3, "White_to_EastAsian"),
+            (1, 2, "Black_to_Latino"),
+            (1, 3, "Black_to_EastAsian"),
+            (2, 3, "Latino_to_EastAsian"),
+        ]
+        successful = []
+
+        print(f"\n=== OPTIMIZED Training Binary Race Directions ===")
+        print(f"🚀 Optimizations enabled:")
+        print(f"   • Max samples per class: {self.max_samples_per_class:,}")
+        print(f"   • Parallel processing: {self.n_jobs} cores")
+        print(f"   • Layer sampling ratio: {self.layer_sampling_ratio:.1%}")
         
-        # Transform back to original scale
-        direction = direction / scaler.scale_
+        pair_pbar = tqdm(important_pairs, desc="Training Direction Pairs", unit="pair")
+        for class1, class2, pair_name in pair_pbar:
+            pair_pbar.set_description(f"Training {pair_name}")
+            if pair_name in self.resume['completed_pairs']:
+                pair_pbar.set_postfix(status="⚠️ SKIPPED", name=pair_name)
+                successful.append(pair_name)
+                continue
+
+            direction = self._train_binary_direction(latents, labels, class1, class2)
+            if direction is not None:
+                save_path = os.path.join(output_dir, f"direction_{pair_name}.pt")
+                torch.save(direction, save_path)
+                successful.append(pair_name)
+                self.resume['completed_pairs'].append(pair_name)
+                self._save_checkpoint()
+                pair_pbar.set_postfix(status="✅ SUCCESS", saved=len(successful))
+            else:
+                pair_pbar.set_postfix(status="⚠️ FAILED", saved=len(successful))
+        pair_pbar.close()
+
+        print(f"\n📊 Direction Training Summary:")
+        print(f"   • Total pairs attempted: {len(important_pairs)}")
+        print(f"   • Successful directions: {len(successful)}")
+        print(f"   • Success rate: {len(successful)/len(important_pairs)*100:.1f}%")
+        for name in successful:
+            print(f"   ✅ {name}")
+
+        if len(successful) > 1:
+            print(f"\n🔄 Creating ensemble direction from {len(successful)} successful directions...")
+            self._create_ensemble_direction(successful, output_dir)
+        elif len(successful) == 1:
+            print(f"\n⚠️  Only 1 successful direction - skipping ensemble creation")
+        else:
+            print("\n❌ No successful directions - cannot create ensemble")
+
+        return len(successful)
+
+    def _train_binary_direction(self, latents, labels, class1, class2):
+        # Smart subsampling để giảm data size
+        X_binary, y_binary = self._smart_subsample(latents, labels, class1, class2)
         
-    elif method == 'svm_ova':
-        # Use SVM One-vs-Rest to get direction for each class
-        svm = SVC(kernel='linear', C=1.0, decision_function_shape='ovr')  # Changed from 'ova' to 'ovr'
+        if np.sum((y_binary == class1) | (y_binary == class2)) < 10:
+            return None
+
+        if X_binary.ndim == 3:
+            return self._train_multilayer_direction_optimized(X_binary, y_binary, class1, class2)
+        else:
+            direction, separation = self._train_layer_direction(X_binary, y_binary, class1, class2)
+            return direction if separation > 0.1 else None
+
+    def _train_multilayer_direction_optimized(self, X_binary, y_binary, class1, class2):
+        """Optimized multilayer training với smart layer selection"""
+        best_direction = None
+        best_separation = 0
+        
+        # Smart layer selection - không test tất cả layers
+        total_layers = X_binary.shape[1]
+        n_test_layers = max(3, int(total_layers * self.layer_sampling_ratio))
+        
+        # Ưu tiên các layers quan trọng (đầu, giữa, cuối)
+        important_layers = [0, total_layers//4, total_layers//2, 3*total_layers//4, total_layers-1]
+        important_layers = [l for l in important_layers if l < total_layers]
+        
+        # Remove duplicates và sort
+        important_layers = sorted(list(set(important_layers)))
+        
+        # Thêm random layers để đạt đủ n_test_layers
+        remaining_layers = [l for l in range(total_layers) if l not in important_layers]
+        
+        # Fix: Kiểm tra số lượng layers cần thêm
+        additional_needed = max(0, n_test_layers - len(important_layers))
+        additional_available = min(len(remaining_layers), additional_needed)
+        
+        if additional_available > 0:
+            np.random.seed(42)
+            additional_layers = np.random.choice(remaining_layers, 
+                                               size=additional_available, 
+                                               replace=False)
+            test_layers = sorted(important_layers + additional_layers.tolist())
+        else:
+            test_layers = important_layers
+        
+        layer_pbar = tqdm(test_layers, desc=f"  Testing layers", leave=False, unit="layer")
+        for layer_idx in layer_pbar:
+            layer_pbar.set_description(f"  Layer {layer_idx:2d}")
+            d, sep = self._train_layer_direction(X_binary[:, layer_idx, :], y_binary, class1, class2)
+            if sep > best_separation:
+                best_separation = sep
+                best_direction = d
+                layer_pbar.set_postfix(best_sep=f"{best_separation:.3f}", best_layer=layer_idx)
+            else:
+                layer_pbar.set_postfix(best_sep=f"{best_separation:.3f}", current=f"{sep:.3f}")
+        layer_pbar.close()
+        
+        return best_direction if best_separation > 0.1 else None
+
+    def _test_separation(self, X, y, direction, class1, class2):
+        proj1 = np.mean(X[y == class1].dot(direction))
+        proj2 = np.mean(X[y == class2].dot(direction))
+        return abs(proj1 - proj2)
+
+    def _train_layer_direction(self, X, y, class1, class2):
+        """Optimized layer direction training với early stopping"""
+        scaler = StandardScaler()
+        X_scaled = scaler.fit_transform(X)
+        
+        directions = []
+        separations = []
+        
+        # Sắp xếp methods theo độ ưu tiên (nhanh nhất trước)
+        methods = [
+            ("Mean Diff", self._train_mean_direction),  # Nhanh nhất
+            ("LDA", self._train_lda_direction),         # Trung bình
+            ("SVM", self._train_svm_direction)          # Chậm nhất
+        ]
+        
+        method_pbar = tqdm(methods, desc="    Methods", leave=False, unit="method")
+        for method_name, method_func in method_pbar:
+            method_pbar.set_description(f"    {method_name}")
+            try:
+                d, sep = method_func(X, X_scaled, y, class1, class2, scaler)
+                if sep > 0:
+                    directions.append(d)
+                    separations.append(sep)
+                    method_pbar.set_postfix(sep=f"{sep:.3f}", status="✅")
+                    
+                    # Early stopping nếu đã có separation tốt
+                    if sep > 2.0 and method_name == "Mean Diff":
+                        method_pbar.set_postfix(sep=f"{sep:.3f}", status="✅ EARLY STOP")
+                        break
+                else:
+                    method_pbar.set_postfix(sep="0.000", status="❌")
+            except Exception as e:
+                method_pbar.set_postfix(status=f"ERROR: {str(e)[:20]}")
+        method_pbar.close()
+
+        if not directions:
+            return None, 0
+            
+        # Ensemble với weighted average
+        weights = np.array(separations)
+        weights = weights / weights.sum()
+        ensemble_direction = np.average([d.numpy() for d in directions], axis=0, weights=weights)
+        ensemble_direction = ensemble_direction / np.linalg.norm(ensemble_direction)
+        final_separation = self._test_separation(X, y, ensemble_direction, class1, class2)
+        
+        return torch.tensor(ensemble_direction, dtype=torch.float32), final_separation
+
+    def _train_svm_direction(self, X, X_scaled, y, class1, class2, scaler):
+        """Optimized SVM với reduced C để tăng tốc"""
+        from sklearn.svm import SVC
+        # Giảm C để tăng tốc training
+        svm = SVC(kernel='linear', C=1.0, max_iter=1000)  # Giảm từ 10.0 xuống 1.0
         svm.fit(X_scaled, y)
-        
-        # Average all class directions (or use the most separable one)
-        direction = np.mean(svm.coef_, axis=0)
-        
-        # Transform back to original scale  
-        direction = direction / scaler.scale_
-        
-    elif method == 'svm_binary':
-        # Alternative: Use multiple binary SVMs and combine
-        from sklearn.multiclass import OneVsRestClassifier
-        svm_ovr = OneVsRestClassifier(SVC(kernel='linear', C=1.0))
-        svm_ovr.fit(X_scaled, y)
-        
-        # Get all binary classifiers' coefficients
-        all_coefs = []
-        for estimator in svm_ovr.estimators_:
-            if hasattr(estimator, 'coef_'):
-                all_coefs.append(estimator.coef_[0])
-        
-        if all_coefs:
-            # Average all directions
-            direction = np.mean(all_coefs, axis=0)
-        else:
-            raise ValueError("No coefficients found in SVM estimators")
-        
-        # Transform back to original scale
-        direction = direction / scaler.scale_
-    
-    # Normalize direction vector
-    direction = direction / np.linalg.norm(direction)
-    
-    return torch.tensor(direction, dtype=torch.float32), scaler
+        direction_svm = svm.coef_[0] / scaler.scale_
+        direction_svm = direction_svm / np.linalg.norm(direction_svm)
+        separation = self._test_separation(X, y, direction_svm, class1, class2)
+        return torch.tensor(direction_svm, dtype=torch.float32), separation
 
-def analyze_race_separation(X, y, direction, race_names=None):
-    """Analyze how well the direction separates different races"""
-    
-    if race_names is None:
-        race_names = {
-            0: "White",
-            1: "Black", 
-            2: "Latino_Hispanic",
-            3: "East Asian",
-            4: "Southeast Asian", 
-            5: "Indian",
-            6: "Middle Eastern"
-        }
-    
-    print("\n=== Race Separation Analysis ===")
-    
-    unique_races = np.unique(y)
-    race_projections = []
-    
-    for race_id in unique_races:
-        race_mask = (y == race_id)
-        if np.sum(race_mask) > 0:
-            race_latents = X[race_mask]
-            projections = race_latents.dot(direction.numpy())
-            mean_proj = np.mean(projections)
-            std_proj = np.std(projections)
-            count = np.sum(race_mask)
-            
-            race_name = race_names.get(race_id, f"Race_{race_id}")
-            print(f"Race {race_id} ({race_name:15s}): mean={mean_proj:+.3f}, std={std_proj:.3f}, count={count:3d}")
-            
-            race_projections.append((race_id, mean_proj, race_name))
-    
-    # Sort by projection value to see ordering
-    race_projections.sort(key=lambda x: x[1])
-    
-    print(f"\n=== Race Ordering (most negative to most positive) ===")
-    for i, (race_id, proj, name) in enumerate(race_projections):
-        print(f"{i+1}. {name:15s} (Race {race_id}): {proj:+.3f}")
-    
-    # Calculate overall separation quality
-    all_means = [proj for _, proj, _ in race_projections]
-    separation_range = max(all_means) - min(all_means)
-    separation_std = np.std(all_means)
-    
-    print(f"\n=== Separation Quality ===")
-    print(f"Projection range: {separation_range:.3f}")
-    print(f"Projection std:   {separation_std:.3f}")
-    
-    if separation_std < 0.1:
-        print("⚠️  WARNING: Poor separation between races!")
-        print("💡 Try different training method or more data")
-    elif separation_std < 0.3:
-        print("⚡ Moderate separation - should work for transformations")
-    else:
-        print("✅ Good separation between races!")
-    
-    return race_projections
+    def _train_lda_direction(self, X, X_scaled, y, class1, class2, scaler):
+        lda = LinearDiscriminantAnalysis()
+        lda.fit(X_scaled, y)
+        direction_lda = lda.coef_[0] / scaler.scale_
+        direction_lda = direction_lda / np.linalg.norm(direction_lda)
+        separation = self._test_separation(X, y, direction_lda, class1, class2)
+        return torch.tensor(direction_lda, dtype=torch.float32), separation
 
-def generate_transformation_guide(race_projections):
-    """Generate guide for alpha values to transform between races"""
-    
-    print(f"\n=== Transformation Guide ===")
-    print("To transform FROM any race TO target race, use these alpha ranges:")
-    print()
-    
-    # Find extremes
-    min_proj = min(proj for _, proj, _ in race_projections)
-    max_proj = max(proj for _, proj, _ in race_projections)
-    proj_range = max_proj - min_proj
-    
-    for race_id, target_proj, race_name in race_projections:
-        # Calculate relative position (0 to 1)
-        relative_pos = (target_proj - min_proj) / proj_range if proj_range > 0 else 0.5
-        
-        # Suggest alpha range
-        if relative_pos < 0.2:
-            alpha_range = "alpha = -6 to -8 (strong negative)"
-        elif relative_pos < 0.4:
-            alpha_range = "alpha = -3 to -5 (moderate negative)"
-        elif relative_pos < 0.6:
-            alpha_range = "alpha = -1 to +1 (neutral/small changes)"
-        elif relative_pos < 0.8:
-            alpha_range = "alpha = +3 to +5 (moderate positive)"
-        else:
-            alpha_range = "alpha = +6 to +8 (strong positive)"
-            
-        print(f"→ {race_name:15s}: {alpha_range}")
+    def _train_mean_direction(self, X, X_scaled, y, class1, class2, scaler):
+        mean1 = np.mean(X[y == class1], axis=0)
+        mean2 = np.mean(X[y == class2], axis=0)
+        direction_mean = mean2 - mean1
+        direction_mean = direction_mean / np.linalg.norm(direction_mean)
+        separation = self._test_separation(X, y, direction_mean, class1, class2)
+        return torch.tensor(direction_mean, dtype=torch.float32), separation
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--latents', type=str, default='latents/latents_sample.npy')
-    parser.add_argument('--labels', type=str, default='latents/labels_sample.npy')
-    parser.add_argument('--output_dir', type=str, default='editing_vectors')
-    parser.add_argument('--attribute', type=str, default='race', choices=['race', 'age', 'gender'])
-    parser.add_argument('--method', type=str, default='lda', choices=['lda', 'svm_ova'])
-    parser.add_argument('--test_size', type=float, default=0.2)
-    args = parser.parse_args()
-    
-    LATENT_PATH = args.latents
-    LABEL_PATH = args.labels
-    SAVE_PATH = os.path.join(args.output_dir, f'{args.attribute}.pt')
-    TEST_SIZE = args.test_size
-    
-    os.makedirs(args.output_dir, exist_ok=True)
+    def _create_ensemble_direction(self, successful_directions, output_dir):
+        print("  🔧 Computing ensemble weights...")
+        directions = [torch.load(os.path.join(output_dir, f"direction_{name}.pt")).numpy() for name in successful_directions]
+        ensemble_dir = np.mean(directions, axis=0)
+        ensemble_dir = ensemble_dir / np.linalg.norm(ensemble_dir)
+        ensemble_tensor = torch.tensor(ensemble_dir, dtype=torch.float32)
+        save_path = os.path.join(output_dir, "direction_ensemble_race.pt")
+        torch.save(ensemble_tensor, save_path)
+        print(f"  ✅ Saved ensemble race direction to {save_path}")
 
-    # === Load latent vectors và nhãn ===
-    print(f"[INFO] Loading latents from {LATENT_PATH}")
-    X = np.load(LATENT_PATH)
-    y = np.load(LABEL_PATH)
-
-    print(f"Original latents shape: {X.shape}")
-    print(f"Labels shape: {y.shape}")
-    
-    # Handle different latent formats
-    if X.ndim == 3:
-        print("[INFO] Detected W-space latents [N, 16, 512], using first layer")
-        X = X[:, 0, :]
-    elif X.ndim == 2:
-        print("[INFO] Detected Z-space or flattened latents")
-    else:
-        raise ValueError(f"Unexpected latent shape: {X.shape}")
-    
-    print(f"Using latents shape: {X.shape}")
-    print(f"Loaded {X.shape[0]} examples with {X.shape[1]} features")
-    
-    unique_labels = np.unique(y)
-    print(f"Found {len(unique_labels)} classes: {unique_labels}")
-    print(f"Label distribution: {np.bincount(y)}")
-
-    # Check if we have enough classes
-    if len(unique_labels) < 2:
-        raise ValueError("Need at least 2 classes for direction training")
-    
-    # Filter out classes with too few samples
-    min_samples = 5
-    valid_classes = []
-    for label in unique_labels:
-        count = np.sum(y == label)
-        if count >= min_samples:
-            valid_classes.append(label)
-        else:
-            print(f"⚠️  Skipping class {label} (only {count} samples)")
-    
-    if len(valid_classes) < 2:
-        raise ValueError(f"Need at least 2 classes with {min_samples}+ samples")
-    
-    # Filter data to only include valid classes
-    valid_mask = np.isin(y, valid_classes)
-    X = X[valid_mask]
-    y = y[valid_mask]
-    
-    print(f"After filtering: {X.shape[0]} samples, {len(valid_classes)} classes")
-
-    # === Split train/test ===
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=TEST_SIZE, random_state=42, stratify=y
-    )
-
-    # === Train direction vector ===
-    print(f"[INFO] Training {args.method.upper()} for {args.attribute} direction...")
-    direction, scaler = train_multiclass_direction(X_train, y_train, method=args.method)
-
-    # === Evaluate direction quality ===
-    print("\n[INFO] Evaluating direction quality...")
-    
-    # Test classification performance using the direction
-    X_train_proj = X_train.dot(direction.numpy()).reshape(-1, 1)
-    X_test_proj = X_test.dot(direction.numpy()).reshape(-1, 1)
-    
-    # Train a simple classifier on projections
-    from sklearn.ensemble import RandomForestClassifier
-    clf = RandomForestClassifier(n_estimators=100, random_state=42)
-    clf.fit(X_train_proj, y_train)
-    y_pred = clf.predict(X_test_proj)
-    
-    print(f"Classification accuracy using direction: {accuracy_score(y_test, y_pred):.4f}")
-    print("\nDetailed classification report:")
-    print(classification_report(y_test, y_pred))
-
-    # === Analyze race separation ===
-    race_projections = analyze_race_separation(X, y, direction)
-    
-    # === Generate transformation guide ===
-    generate_transformation_guide(race_projections)
-
-    # === Save direction vector ===
-    torch.save(direction, SAVE_PATH)
-    print(f"\n[DONE] Saved normalized {args.attribute} direction to {SAVE_PATH}")
-    print(f"Direction vector shape: {direction.shape}")
-
-    # === Create visualization ===
-    try:
-        import matplotlib.pyplot as plt
-        
-        plt.figure(figsize=(15, 10))
-        
-        # Race names for better labels
-        race_names = {
-            0: "White", 1: "Black", 2: "Latino", 3: "E.Asian", 
-            4: "SE.Asian", 5: "Indian", 6: "M.Eastern"
-        }
-        
-        # Subplot 1: Distribution of projections
-        plt.subplot(2, 2, 1)
-        for label in valid_classes:
-            idx = (y == label)
-            if np.sum(idx) > 0:
-                projections = X[idx].dot(direction.numpy())
-                race_name = race_names.get(label, f"Race_{label}")
-                plt.hist(projections, alpha=0.6, bins=20, label=f"{race_name}")
-        
-        plt.legend()
-        plt.title(f"Distribution of {args.attribute} classes along direction")
-        plt.xlabel("Projection value")
-        plt.ylabel("Count")
-        
-        # Subplot 2: Mean projections
-        plt.subplot(2, 2, 2)
-        means = []
-        labels_list = []
-        for race_id, mean_proj, race_name in race_projections:
-            means.append(mean_proj)
-            labels_list.append(f"{race_name}")
-        
-        colors = plt.cm.Set3(np.linspace(0, 1, len(means)))
-        bars = plt.barh(labels_list, means, color=colors)
-        plt.title(f"Mean projection of each {args.attribute}")
-        plt.xlabel("Mean projection value")
-        
-        # Add value labels on bars
-        for bar, mean in zip(bars, means):
-            plt.text(mean + 0.01 if mean >= 0 else mean - 0.01, bar.get_y() + bar.get_height()/2, 
-                    f'{mean:.3f}', ha='left' if mean >= 0 else 'right', va='center')
-        
-        # Subplot 3: Projection scatter (if we have enough dimensions)
-        plt.subplot(2, 2, 3)
-        projections = X.dot(direction.numpy())
-        scatter_colors = [colors[list(valid_classes).index(label)] for label in y]
-        plt.scatter(projections, np.random.normal(0, 0.1, len(projections)), 
-                   c=scatter_colors, alpha=0.6)
-        plt.xlabel("Projection on direction vector")
-        plt.ylabel("Random jitter")
-        plt.title("All samples projected on direction")
-        
-        # Subplot 4: Alpha transformation guide
-        plt.subplot(2, 2, 4)
-        alpha_suggestions = []
-        race_names_short = []
-        
-        min_proj = min(proj for _, proj, _ in race_projections)
-        max_proj = max(proj for _, proj, _ in race_projections)
-        proj_range = max_proj - min_proj
-        
-        for race_id, target_proj, race_name in race_projections:
-            relative_pos = (target_proj - min_proj) / proj_range if proj_range > 0 else 0.5
-            # Convert relative position to suggested alpha
-            suggested_alpha = (relative_pos - 0.5) * 12  # Scale to -6 to +6
-            alpha_suggestions.append(suggested_alpha)
-            race_names_short.append(race_name[:8])  # Shorter names for plot
-        
-        bars = plt.barh(race_names_short, alpha_suggestions, color=colors[:len(alpha_suggestions)])
-        plt.title("Suggested alpha values for transformation")
-        plt.xlabel("Alpha value")
-        plt.axvline(x=0, color='black', linestyle='--', alpha=0.5)
-        
-        plt.tight_layout()
-        viz_path = os.path.join(args.output_dir, f"{args.attribute}_multiclass_analysis.png")
-        plt.savefig(viz_path, dpi=150, bbox_inches='tight')
-        print(f"[INFO] Saved analysis visualization to {viz_path}")
-        
-    except ImportError:
-        print("[WARN] Matplotlib not available. Skipping visualization.")
-    except Exception as e:
-        print(f"[WARN] Error creating visualization: {e}")
+    def _save_checkpoint(self):
+        with open(self.checkpoint_path, 'w') as f:
+            json.dump(self.resume, f)
 
 if __name__ == '__main__':
-    main()
+    import argparse
+    parser = argparse.ArgumentParser(description='Train binary race directions with resume - OPTIMIZED')
+    parser.add_argument('--latents', type=str, default='latents/latents.npy', help='Path to latents.npy')
+    parser.add_argument('--labels', type=str, default='latents/labels.npy', help='Path to labels.npy')
+    parser.add_argument('--output_dir', type=str, default='editing_vectors', help='Where to save directions')
+    parser.add_argument('--device', type=str, default='cuda', help='Torch device')
+    parser.add_argument('--max_samples', type=int, default=5000, help='Max samples per class for training')
+    parser.add_argument('--layer_ratio', type=float, default=0.3, help='Ratio of layers to test')
+    args = parser.parse_args()
+
+    print("🚀 Loading data...")
+    latents = np.load(args.latents)
+    labels = np.load(args.labels)
+    print(f"   • Loaded latents: {latents.shape}")
+    print(f"   • Loaded labels: {labels.shape}")
+    
+    trainer = BinaryRaceDirectionTrainer(
+        device=args.device,
+        max_samples_per_class=args.max_samples,
+        layer_sampling_ratio=args.layer_ratio
+    )
+    
+    count = trainer.train_pairwise_directions(latents, labels, args.output_dir)
+    print(f"🎉 OPTIMIZED TRAINING COMPLETE - {count} successful directions")

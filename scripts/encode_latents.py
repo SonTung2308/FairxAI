@@ -118,7 +118,6 @@ class ImprovedStyleGAN3Projector:
 
 class BinaryRaceDirectionTrainer:
     """Train specific binary directions for better race separation"""
-    
     def __init__(self, device):
         self.device = device
         self.race_names = {
@@ -143,19 +142,41 @@ class BinaryRaceDirectionTrainer:
         successful_directions = []
         
         print("\n=== Training Binary Race Directions ===")
-        for class1, class2, pair_name in important_pairs:
+        
+        # Main progress bar for all pairs
+        pair_pbar = tqdm(important_pairs, desc="Training Direction Pairs", unit="pair")
+        
+        for class1, class2, pair_name in pair_pbar:
+            pair_pbar.set_description(f"Training {pair_name}")
+            
             direction = self._train_binary_direction(latents, labels, class1, class2, pair_name)
             if direction is not None:
                 save_path = os.path.join(output_dir, f"direction_{pair_name}.pt")
                 torch.save(direction, save_path)
                 successful_directions.append((pair_name, direction))
-                print(f"✅ Saved {pair_name} direction")
+                pair_pbar.set_postfix(status="✅ SUCCESS", saved=len(successful_directions))
             else:
-                print(f"⚠️  Failed to train {pair_name} direction")
+                pair_pbar.set_postfix(status="⚠️ FAILED", saved=len(successful_directions))
+        
+        pair_pbar.close()
+        
+        # Summary
+        print(f"\n📊 Direction Training Summary:")
+        print(f"   • Total pairs attempted: {len(important_pairs)}")
+        print(f"   • Successful directions: {len(successful_directions)}")
+        print(f"   • Success rate: {len(successful_directions)/len(important_pairs)*100:.1f}%")
+        
+        for pair_name, _ in successful_directions:
+            print(f"   ✅ {pair_name}")
         
         # Create ensemble direction if we have multiple successful directions
         if len(successful_directions) > 1:
+            print(f"\n🔄 Creating ensemble direction from {len(successful_directions)} successful directions...")
             self._create_ensemble_direction(successful_directions, output_dir)
+        elif len(successful_directions) == 1:
+            print(f"\n⚠️  Only 1 successful direction - skipping ensemble creation")
+        else:
+            print(f"\n❌ No successful directions - cannot create ensemble")
         
         return len(successful_directions)
     
@@ -175,16 +196,26 @@ class BinaryRaceDirectionTrainer:
             best_direction = None
             best_separation = 0
             
-            # Test different layers
-            for layer_idx in [0, 4, 8, 12, 15]:
-                if layer_idx < X_binary.shape[1]:
-                    X_layer = X_binary[:, layer_idx, :]
-                    direction, separation = self._train_layer_direction(X_layer, y_binary, class1, class2)
-                    
-                    if separation > best_separation:
-                        best_separation = separation
-                        best_direction = direction
+            # Test different layers with progress bar
+            test_layers = [0, 4, 8, 12, 15]
+            available_layers = [l for l in test_layers if l < X_binary.shape[1]]
             
+            layer_pbar = tqdm(available_layers, desc=f"  Testing layers", leave=False, unit="layer")
+            
+            for layer_idx in layer_pbar:
+                layer_pbar.set_description(f"  Layer {layer_idx:2d}")
+                
+                X_layer = X_binary[:, layer_idx, :]
+                direction, separation = self._train_layer_direction(X_layer, y_binary, class1, class2)
+                
+                if separation > best_separation:
+                    best_separation = separation
+                    best_direction = direction
+                    layer_pbar.set_postfix(best_sep=f"{best_separation:.3f}", best_layer=layer_idx)
+                else:
+                    layer_pbar.set_postfix(best_sep=f"{best_separation:.3f}", current=f"{separation:.3f}")
+            
+            layer_pbar.close()
             return best_direction if best_separation > 0.1 else None
         else:
             direction, separation = self._train_layer_direction(X_binary, y_binary, class1, class2)
@@ -202,48 +233,31 @@ class BinaryRaceDirectionTrainer:
         directions = []
         separations = []
         
-        # Method 1: SVM
-        try:
-            svm = SVC(kernel='linear', C=10.0)
-            svm.fit(X_scaled, y)
-            direction_svm = svm.coef_[0] / scaler.scale_
-            direction_svm = direction_svm / np.linalg.norm(direction_svm)
-            
-            # Test separation
-            sep = self._test_separation(X, y, direction_svm, class1, class2)
-            if sep > 0:
-                directions.append(direction_svm)
-                separations.append(sep)
-        except:
-            pass
+        # Define methods to try
+        methods = [
+            ("SVM", self._train_svm_direction),
+            ("LDA", self._train_lda_direction), 
+            ("Mean Diff", self._train_mean_direction)
+        ]
         
-        # Method 2: LDA
-        try:
-            lda = LinearDiscriminantAnalysis()
-            lda.fit(X_scaled, y)
-            direction_lda = lda.coef_[0] / scaler.scale_
-            direction_lda = direction_lda / np.linalg.norm(direction_lda)
-            
-            sep = self._test_separation(X, y, direction_lda, class1, class2)
-            if sep > 0:
-                directions.append(direction_lda)
-                separations.append(sep)
-        except:
-            pass
+        # Train each method with mini progress bar
+        method_pbar = tqdm(methods, desc="    Methods", leave=False, unit="method")
         
-        # Method 3: Mean difference (simple but effective)
-        try:
-            mean1 = np.mean(X[y == class1], axis=0)
-            mean2 = np.mean(X[y == class2], axis=0)
-            direction_mean = mean2 - mean1
-            direction_mean = direction_mean / np.linalg.norm(direction_mean)
+        for method_name, method_func in method_pbar:
+            method_pbar.set_description(f"    {method_name}")
             
-            sep = self._test_separation(X, y, direction_mean, class1, class2)
-            if sep > 0:
-                directions.append(direction_mean)
-                separations.append(sep)
-        except:
-            pass
+            try:
+                direction, separation = method_func(X, X_scaled, y, class1, class2, scaler)
+                if separation > 0:
+                    directions.append(direction)
+                    separations.append(separation)
+                    method_pbar.set_postfix(sep=f"{separation:.3f}", status="✅")
+                else:
+                    method_pbar.set_postfix(sep="0.000", status="❌")
+            except Exception as e:
+                method_pbar.set_postfix(status=f"ERROR: {str(e)[:20]}")
+        
+        method_pbar.close()
         
         if not directions:
             return None, 0
@@ -259,6 +273,34 @@ class BinaryRaceDirectionTrainer:
         
         return torch.tensor(ensemble_direction, dtype=torch.float32), final_separation
     
+    def _train_svm_direction(self, X, X_scaled, y, class1, class2, scaler):
+        """Train SVM direction"""
+        from sklearn.svm import SVC
+        svm = SVC(kernel='linear', C=10.0)
+        svm.fit(X_scaled, y)
+        direction_svm = svm.coef_[0] / scaler.scale_
+        direction_svm = direction_svm / np.linalg.norm(direction_svm)
+        separation = self._test_separation(X, y, direction_svm, class1, class2)
+        return direction_svm, separation
+    
+    def _train_lda_direction(self, X, X_scaled, y, class1, class2, scaler):
+        """Train LDA direction"""
+        lda = LinearDiscriminantAnalysis()
+        lda.fit(X_scaled, y)
+        direction_lda = lda.coef_[0] / scaler.scale_
+        direction_lda = direction_lda / np.linalg.norm(direction_lda)
+        separation = self._test_separation(X, y, direction_lda, class1, class2)
+        return direction_lda, separation
+    
+    def _train_mean_direction(self, X, X_scaled, y, class1, class2, scaler):
+        """Train mean difference direction"""
+        mean1 = np.mean(X[y == class1], axis=0)
+        mean2 = np.mean(X[y == class2], axis=0)
+        direction_mean = mean2 - mean1
+        direction_mean = direction_mean / np.linalg.norm(direction_mean)
+        separation = self._test_separation(X, y, direction_mean, class1, class2)
+        return direction_mean, separation
+    
     def _test_separation(self, X, y, direction, class1, class2):
         """Test how well direction separates two classes"""
         proj1 = np.mean(X[y == class1].dot(direction))
@@ -267,6 +309,8 @@ class BinaryRaceDirectionTrainer:
     
     def _create_ensemble_direction(self, successful_directions, output_dir):
         """Create ensemble direction from multiple binary directions"""
+        print("  🔧 Computing ensemble weights...")
+        
         directions = [dir.numpy() for _, dir in successful_directions]
         
         # Simple average ensemble
@@ -276,78 +320,7 @@ class BinaryRaceDirectionTrainer:
         ensemble_tensor = torch.tensor(ensemble_dir, dtype=torch.float32)
         save_path = os.path.join(output_dir, "direction_ensemble_race.pt")
         torch.save(ensemble_tensor, save_path)
-        print(f"✅ Saved ensemble race direction")
-
-def encode_images_with_improved_projection(df, projector, trainer, device, img_dir='data/images/train', num_samples=None, mapping_save_path=None):
-    """Encode images with improved projection and immediate direction training"""
-    transform_func = transforms.Compose([
-        transforms.Resize((1024, 1024)),
-        transforms.ToTensor(),
-        transforms.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5])
-    ])
-    
-    latents = []
-    labels = []
-    mapping_records =  []
-    
-    # Use subset of data if num_samples is specified
-    if num_samples is not None:
-        df = df.head(num_samples)
-    print(f"Projecting {len(df)} images with improved method...")
-
-    # Reduce projection iterations for speed
-    projection_iters_stage1 = 100
-    projection_iters_stage2 = 100
-
-    for idx, row in tqdm(df.iterrows(), total=len(df), desc="Projecting to W-space"):
-        try:
-            img_path = os.path.join(img_dir, os.path.basename(row['file']))
-            if not os.path.exists(img_path):
-                continue
-
-            label = row['race_7c']
-
-            # Load and preprocess image
-            img = Image.open(img_path).convert('RGB')
-            img_tensor = transform_func(img).unsqueeze(0).to(device)
-
-            # Project with improved method (fewer iterations)
-            w = projector.project_multistage(img_tensor, verbose=(idx == 0), 
-                                             iters_stage1=projection_iters_stage1, 
-                                             iters_stage2=projection_iters_stage2)
-            # CHUẨN HÓA latent về (16, 512)
-            w_np = w.detach().cpu().numpy()
-            if w_np.shape[0] == 1:
-                w_np = w_np[0]
-            latents.append(w_np)
-            labels.append(int(label))
-            mapping_records.append({
-                'latent_idx': len(latents) - 1,
-                'file': row['file'],
-                'train_csv_index': row.name
-            })
-        except Exception as e:
-            print(f"[WARN] Failed to project {img_path}: {e}")
-            continue
-
-    if not latents:
-        raise ValueError("No images were successfully encoded!")
-
-    latents_array = np.stack(latents, axis=0)   # (N, 16, 512)
-    labels_array = np.array(labels)
-
-    # Immediately train directions on the encoded latents
-    print("\n[INFO] Training race directions on encoded latents...")
-    directions_saved = trainer.train_pairwise_directions(latents_array, labels_array, "editing_vectors")
-    print(f"[INFO] Successfully trained {directions_saved} race directions")
-
-    if mapping_save_path and mapping_records:
-        mapping_df = pd.DataFrame(mapping_records)
-        mapping_df.to_csv(mapping_save_path, index=False)
-        print(f"[INFO] Saved latent mapping to {mapping_save_path}")
-
-    return latents_array, labels_array
-
+        print(f"  ✅ Saved ensemble race direction to {save_path}")
 
 def resume_encode_images(
     df,
@@ -362,8 +335,6 @@ def resume_encode_images(
 ):
     """Resume-enabled encoding with proper checkpoint handling"""
     
-    import signal
-
     os.makedirs(checkpoint_dir, exist_ok=True)
     latents_ckpt = os.path.join(checkpoint_dir, 'latents_checkpoint.npy')
     labels_ckpt = os.path.join(checkpoint_dir, 'labels_checkpoint.npy')
@@ -379,7 +350,7 @@ def resume_encode_images(
             labels_data = np.load(labels_ckpt, allow_pickle=True)
             mapping_df = pd.read_csv(mapping_ckpt)
             
-            # CHUẨN HÓA lại latent
+            # Normalize latent shapes
             latents = []
             for arr in latents_data:
                 arr = np.array(arr)
@@ -412,7 +383,6 @@ def resume_encode_images(
         print("\n[INFO] Ctrl+C detected! Saving checkpoint before exit...")
         try:
             if global_latents:
-                # CHUẨN HÓA
                 latents_fixed = []
                 for arr in global_latents:
                     arr = np.array(arr)
@@ -457,8 +427,8 @@ def resume_encode_images(
                 iters_stage1=100, 
                 iters_stage2=100
             )
-
-            # CHUẨN HÓA latent về (16,512)
+            
+            # Normalize latent shape to (16,512)
             w_np = w.detach().cpu().numpy()
             if w_np.shape[0] == 1:
                 w_np = w_np[0]
@@ -476,7 +446,7 @@ def resume_encode_images(
             global_mapping_records = mapping_records
             
             processed_count += 1
-
+            
             # Save checkpoint every checkpoint_step images OR at the end
             if (processed_count % checkpoint_step == 0) or (idx == total - 1):
                 try:
@@ -538,7 +508,7 @@ def main():
     parser.add_argument('--stylegan_weights', type=str, default='pretrained/stylegan3-t-ffhq-1024x1024.pkl')
     parser.add_argument('--num_samples', type=int, default=None, help='Number of samples to process (set to None to use all)')
     parser.add_argument('--img_dir', type=str, default='data/images/train', help='Directory containing images')
-    parser.add_argument('--resume', action='store_true', help='Resume encoding (continue from checkpoint)')
+    parser.add_argument('--resume', action='store_true', help='Resume encoding from last checkpoint')
     parser.add_argument('--checkpoint_step', type=int, default=50, help='Save checkpoint every N images')
     args = parser.parse_args()
 
@@ -549,7 +519,7 @@ def main():
     print(f"[INFO] Loading dataset from {args.csv}")
     df = pd.read_csv(args.csv).drop_duplicates(subset='file')
     
-    # Balance dataset by race for better direction training
+    # Balance dataset by race for direction training (optional based on num_samples)
     if args.num_samples is not None:
         race_counts = df['race_7c'].value_counts()
         min_samples_per_race = min(race_counts.min(), args.num_samples // 7)
@@ -566,32 +536,7 @@ def main():
         print(f"Race distribution: {df['race_7c'].value_counts().sort_index().tolist()}")
     else:
         print(f"[INFO] Using all {len(df)} samples from train.csv for encoding.")
-    
-    # --- Select only as many images as needed for CF plan ---
-    cf_plan_path = 'results/cf_planning/cf_generation_plan.json'
-    sampling_strategy = None
-    if os.path.exists(cf_plan_path):
-        with open(cf_plan_path, 'r') as f:
-            cf_plan = json.load(f)
-        sampling_strategy = cf_plan['sampling_strategy']
 
-    # Build sampled dataframe
-    if sampling_strategy is not None:
-        selected_dfs = []
-        for race_name, n_samples in sampling_strategy.items():
-            # Map race name to race id, hoặc đọc ngược từ cf_plan['cf_plan'][race_name]['race_id']
-            race_id = cf_plan['cf_plan'][race_name]['race_id']
-            race_df = df[df['race_7c'] == race_id]
-            if len(race_df) > 0:
-                sampled = race_df.sample(min(len(race_df), n_samples), random_state=42)
-                selected_dfs.append(sampled)
-        if selected_dfs:
-            df = pd.concat(selected_dfs, ignore_index=True)
-            df = df.sample(frac=1, random_state=42).reset_index(drop=True)
-        print(f"[INFO] Selected {len(df)} images to match sampling_strategy in CF plan.")
-    else:
-        print("[WARN] CF plan not found, using all data or --num_samples if set.")
-    
     # Load StyleGAN3 generator
     print("[INFO] Starting improved projection with resume and checkpointing...")
     G = load_stylegan_generator(args.stylegan_weights, device)
@@ -613,16 +558,32 @@ def main():
 
     # Train directions after encoding is complete
     if os.path.exists(args.out_latents) and os.path.exists(args.out_labels):
+        print("\n" + "="*60)
+        print("🚀 STARTING DIRECTION TRAINING")
+        print("="*60)
+        
         print("[INFO] Loading latent codes for direction training...")
         latents = np.load(args.out_latents)
         labels = np.load(args.out_labels)
         print(f"[INFO] Latents shape: {latents.shape}, Labels shape: {labels.shape}")
-        print("[INFO] Training directions from saved latent codes...")
-        trainer.train_pairwise_directions(latents, labels, "editing_vectors")
+        
+        # Show class distribution
+        unique_labels, counts = np.unique(labels, return_counts=True)
+        print(f"[INFO] Class distribution:")
+        for label, count in zip(unique_labels, counts):
+            race_name = trainer.race_names.get(label, f"Unknown_{label}")
+            print(f"   {label}: {race_name:15} - {count:4d} samples")
+        
+        print("\n[INFO] Training directions from saved latent codes...")
+        num_successful = trainer.train_pairwise_directions(latents, labels, "editing_vectors")
+        
+        print("\n" + "="*60)
+        print(f"🎉 DIRECTION TRAINING COMPLETE - {num_successful} successful directions")
+        print("="*60)
     else:
         print("[WARN] No latent codes found to train directions on.")
 
-    print(f"[DONE] All encoding/checkpoint/train done!")
+    print(f"\n[DONE] All encoding/checkpoint/train done!")
 
 if __name__ == '__main__':
     main()

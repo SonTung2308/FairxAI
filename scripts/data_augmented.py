@@ -1,6 +1,7 @@
 import os
 import shutil
 import pandas as pd
+from tqdm import tqdm
 
 # Mapping cho race/gender như FairFace 7c
 race_7c_map = {
@@ -31,6 +32,62 @@ def safe_int(val, default=-1):
     except:
         return default
 
+def transfer_and_cleanup_images(cf_files, cf_img_dir, img_dir):
+    """
+    Chuyển từng ảnh từ thư mục CF sang thư mục train và xóa ngay lập tức
+    """
+    os.makedirs(img_dir, exist_ok=True)
+    
+    transferred_count = 0
+    deleted_count = 0
+    warning_count = 0
+    
+    print(f"🔄 Bắt đầu chuyển {len(cf_files)} ảnh counterfactual...")
+    
+    # Sử dụng tqdm để hiển thị progress bar
+    for file_rel in tqdm(cf_files, desc="Transferring images", unit="file"):
+        fname = os.path.basename(file_rel)
+        src = os.path.join(cf_img_dir, fname)
+        dst = os.path.join(img_dir, fname)
+        
+        # Kiểm tra file đích đã tồn tại chưa
+        if os.path.exists(dst):
+            # Nếu file đích đã tồn tại, chỉ cần xóa file nguồn
+            try:
+                if os.path.exists(src):
+                    os.remove(src)
+                    deleted_count += 1
+            except Exception as e:
+                print(f"\n[WARNING] Không xóa được {src}: {e}")
+                warning_count += 1
+            continue
+        
+        # Copy file
+        if os.path.exists(src):
+            try:
+                # Copy file sang thư mục đích
+                shutil.copy2(src, dst)
+                transferred_count += 1
+                
+                # Xóa file nguồn ngay lập tức
+                os.remove(src)
+                deleted_count += 1
+                
+            except Exception as e:
+                print(f"\n[WARNING] Lỗi khi xử lý {fname}: {e}")
+                warning_count += 1
+        else:
+            print(f"\n[WARNING] Không tìm thấy file CF: {src}")
+            warning_count += 1
+    
+    print(f"\n✅ Hoàn thành!")
+    print(f"   📁 Đã chuyển: {transferred_count} ảnh")
+    print(f"   🗑️  Đã xóa: {deleted_count} ảnh")
+    if warning_count > 0:
+        print(f"   ⚠️  Cảnh báo: {warning_count} file")
+    
+    return transferred_count, deleted_count, warning_count
+
 def main():
     train_csv = 'data/splits/train.csv'
     cf_csv = 'counterfactuals/train_cf.csv'
@@ -39,6 +96,7 @@ def main():
     out_csv = 'data/splits/train_augmented.csv'
 
     # Đọc dữ liệu
+    print("📖 Đang đọc dữ liệu...")
     df_goc = pd.read_csv(train_csv)
     df_cf = pd.read_csv(cf_csv)
 
@@ -46,21 +104,12 @@ def main():
     df_goc['file'] = df_goc['file'].apply(lambda x: f'images/{os.path.basename(str(x))}')
     df_cf['file'] = df_cf['file'].apply(lambda x: f'images/{os.path.basename(str(x))}')
 
-    # 2. Copy ảnh CF vào data/images/train với đúng tên
-    os.makedirs(img_dir, exist_ok=True)
+    # 2. Chuyển và xóa ảnh CF với progress bar
     cf_files = df_cf['file'].unique()
-    for file_rel in cf_files:
-        fname = os.path.basename(file_rel)
-        src = os.path.join(cf_img_dir, fname)
-        dst = os.path.join(img_dir, fname)
-        if not os.path.exists(dst):
-            if os.path.exists(src):
-                shutil.copy2(src, dst)
-            else:
-                print(f"[WARNING] Không tìm thấy file CF: {src}")
-    print(f"✅ Đã copy {len(cf_files)} ảnh CF sang {img_dir}")
+    transferred, deleted, warnings = transfer_and_cleanup_images(cf_files, cf_img_dir, img_dir)
 
     # 3. CHUẨN HÓA metadata GỐC
+    print("🔧 Đang chuẩn hóa metadata gốc...")
     if 'race' not in df_goc.columns:
         df_goc['race'] = df_goc['race_7c']
     if 'gender' not in df_goc.columns:
@@ -75,6 +124,7 @@ def main():
         base = os.path.basename(filename)
         subj = base.split('_')[0].split('.')[0]
         return subj
+    
     df_goc['subject_id'] = df_goc['file'].apply(extract_subject_id)
     df_cf['subject_id'] = df_cf['file'].apply(extract_subject_id)
     df_goc['is_cf'] = False
@@ -86,6 +136,7 @@ def main():
     df_goc['age_group'] = df_goc['age'].map(age_group_map).fillna('Unknown').astype(str)
 
     # 4. CHUẨN HÓA metadata COUNTERFACTUAL
+    print("🔧 Đang chuẩn hóa metadata counterfactual...")
     for col in ['subject_id', 'is_cf', 'cf_type', 'cf_strength', 'race', 'gender', 'age']:
         if col not in df_cf.columns:
             if col == 'is_cf':
@@ -117,6 +168,7 @@ def main():
     df_cf = df_cf[keep_columns]
 
     # 5. Gộp lại, fill toàn bộ NaN nếu còn
+    print("📊 Đang gộp dữ liệu...")
     df_all = pd.concat([df_goc, df_cf], ignore_index=True)
     for col in df_all.columns:
         if df_all[col].dtype == object:
@@ -129,26 +181,39 @@ def main():
     df_all.to_csv(out_csv, index=False)
     print(f"[SUCCESS] Đã lưu metadata huấn luyện MULTI-TASK AN TOÀN tại: {out_csv}")
 
-    # 6. XÓA HẾT ẢNH trong counterfactuals/images/
-    deleted_count = 0
-    for fname in os.listdir(cf_img_dir):
-        file_path = os.path.join(cf_img_dir, fname)
-        try:
-            if os.path.isfile(file_path):
+    # 6. Kiểm tra và dọn dẹp thư mục CF (nếu còn file nào sót lại)
+    print("🧹 Đang kiểm tra và dọn dẹp thư mục counterfactuals...")
+    remaining_files = []
+    if os.path.exists(cf_img_dir):
+        remaining_files = [f for f in os.listdir(cf_img_dir) if os.path.isfile(os.path.join(cf_img_dir, f))]
+    
+    if remaining_files:
+        print(f"⚠️  Phát hiện {len(remaining_files)} file còn sót lại, đang xóa...")
+        for fname in tqdm(remaining_files, desc="Cleaning up", unit="file"):
+            file_path = os.path.join(cf_img_dir, fname)
+            try:
                 os.remove(file_path)
-                deleted_count += 1
-        except Exception as e:
-            print(f"[WARNING] Không xóa được {file_path}: {e}")
-    print(f"🗑️  Đã xóa {deleted_count} ảnh counterfactuals khỏi {cf_img_dir}")
+            except Exception as e:
+                print(f"\n[WARNING] Không xóa được {file_path}: {e}")
+        print("✅ Hoàn tất dọn dẹp!")
+    else:
+        print("✅ Thư mục counterfactuals đã sạch!")
 
     # Thống kê nhanh
-    print("\n--- Distribution by race (after augmentation) ---")
+    print("\n" + "="*50)
+    print("📈 THỐNG KÊ CUỐI CÙNG")
+    print("="*50)
+    print(f"📁 Tổng số mẫu: {len(df_all)}")
+    print(f"🔄 Đã chuyển: {transferred} ảnh")
+    print(f"🗑️  Đã xóa: {deleted} ảnh")
+    
+    print("\n--- Phân bố theo chủng tộc (sau augmentation) ---")
     print(df_all['race_name'].value_counts())
-    print("\n--- Distribution by gender ---")
+    print("\n--- Phân bố theo giới tính ---")
     print(df_all['gender_name'].value_counts())
-    print("\n--- Distribution by age group ---")
+    print("\n--- Phân bố theo nhóm tuổi ---")
     print(df_all['age_group'].value_counts())
-    print("\n--- Distribution by is_cf ---")
+    print("\n--- Phân bố theo loại dữ liệu ---")
     print(df_all['is_cf'].value_counts())
 
 if __name__ == '__main__':

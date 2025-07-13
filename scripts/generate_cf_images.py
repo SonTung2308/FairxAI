@@ -11,7 +11,6 @@ from torchvision.utils import save_image
 LATENTS_PATH = 'latents/latents.npy'
 MAPPING_PATH = 'latents/latent_mapping.csv'
 TRAIN_CSV_PATH = 'data/splits/train.csv'
-CF_PLAN_PATH = 'results/cf_planning/cf_generation_plan.json'
 DIRECTIONS_DIR = 'editing_vectors'
 OUTPUT_DIR = 'counterfactuals/images'
 META_OUTPUT = 'counterfactuals/train_cf.csv'
@@ -61,43 +60,18 @@ def load_directions(directions_dir):
 
 # ==== CF DIRECTION PRIORITY PER IMAGE ====
 def get_cf_directions_for_image(meta, directions):
-    # Ưu tiên sinh các kiểu race trước (nếu có), sau đó gender, age
-    # Bạn có thể custom danh sách dưới tuỳ plan của bạn
     race_names = {0:"White", 1:"Black", 2:"Latino", 3:"EastAsian", 4:"SoutheastAsian", 5:"Indian", 6:"MiddleEastern"}
     original_race = meta['race']
-    race_dir_candidates = []
-    # Liệt kê các direction có thể cho race hiện tại
-    for k in directions.keys():
-        if "_to_" in k and race_names[original_race].replace("_","") in k:
-            race_dir_candidates.append(k)
-    dir_priority = race_dir_candidates + [d for d in ['gender','age'] if d in directions]
-    return dir_priority
+    race_dir_candidates = [k for k in directions.keys() if "_to_" in k and race_names[original_race].replace("_", "") in k]
+    # priority: race directions first, then gender, age
+    return race_dir_candidates + [d for d in ['gender','age'] if d in directions]
 
 # ==== APPLY DIRECTION ====
 def apply_direction(w, direction, alpha=6.0):
     return w + alpha * direction.view(1, -1)
 
-# ==== SAMPLING THEO CF PLAN ====
-def get_sampled_indices_from_plan(cf_plan):
-    selected_indices = []
-    for race_name, plan in cf_plan['cf_plan'].items():
-        race_id = plan['race_id']
-        needed = plan.get('needed_cf_total', 0)
-        all_idx = [i for i in range(len(latents)) if get_meta_for_latent_idx(i)['race'] == race_id]
-        if len(all_idx) == 0: continue
-        sampled = np.random.choice(all_idx, min(len(all_idx), needed), replace=False)
-        selected_indices.extend(sampled)
-    return sorted(selected_indices)
-
 # ==== GENERATE 5 CFs PER IMAGE ====
-def generate_cf_images(
-    latents, 
-    selected_indices, 
-    decoder, 
-    directions, 
-    output_dir, 
-    meta_output
-):
+def generate_cf_images(latents, selected_indices, decoder, directions, output_dir, meta_output):
     os.makedirs(output_dir, exist_ok=True)
     meta_records = []
     n_cf_per_img = 5
@@ -108,9 +82,12 @@ def generate_cf_images(
         cf_types = []
         count_cf = 0
         used_directions = set()
+        # generate prioritized CFs
         for dir_name in cf_directions:
-            if dir_name not in directions: continue
-            if count_cf >= n_cf_per_img: break
+            if count_cf >= n_cf_per_img:
+                break
+            if dir_name not in directions:
+                continue
             w_cf = apply_direction(w_latent, directions[dir_name])
             img_cf = decoder.synthesis(w_cf.unsqueeze(0)).clamp(-1, 1)
             save_path = os.path.join(output_dir, f"{latent_idx:05d}_cf_{dir_name}.jpg")
@@ -119,8 +96,8 @@ def generate_cf_images(
                 'file': os.path.relpath(save_path, os.path.dirname(meta_output)),
                 'cf_type': dir_name,
                 'race': meta['race'],
-                'gender': 1-meta['gender'] if dir_name=="gender" else meta['gender'],
-                'age': meta['age']+15 if (dir_name=="age") else meta['age'],
+                'gender': (1-meta['gender']) if dir_name == 'gender' else meta['gender'],
+                'age': (meta['age']+15) if dir_name == 'age' else meta['age'],
                 'is_cf': True,
                 'latent_idx': latent_idx,
                 'train_csv_index': meta['train_csv_index'],
@@ -128,11 +105,12 @@ def generate_cf_images(
             })
             used_directions.add(dir_name)
             count_cf += 1
-        # Nếu < 5 thì random bổ sung (nếu còn direction nào khác)
+        # fill remaining CFs with other directions
         if count_cf < n_cf_per_img:
             remaining = [k for k in directions.keys() if k not in used_directions]
             for dir_name in remaining:
-                if count_cf >= n_cf_per_img: break
+                if count_cf >= n_cf_per_img:
+                    break
                 w_cf = apply_direction(w_latent, directions[dir_name])
                 img_cf = decoder.synthesis(w_cf.unsqueeze(0)).clamp(-1, 1)
                 save_path = os.path.join(output_dir, f"{latent_idx:05d}_cf_{dir_name}.jpg")
@@ -150,7 +128,7 @@ def generate_cf_images(
                 })
                 count_cf += 1
 
-        # Lưu meta cho gốc
+        # original metadata
         meta_records.append({
             'file': meta['file'],
             'cf_type': 'original',
@@ -162,7 +140,6 @@ def generate_cf_images(
             'train_csv_index': meta['train_csv_index'],
             'orig_file': meta['file']
         })
-        # Lưu meta cho CF
         meta_records.extend(cf_types)
 
     # Save metadata
@@ -176,13 +153,8 @@ def main():
     decoder = load_stylegan_generator(STYLEGAN3_CKPT, DEVICE)
     # Load directions
     directions = load_directions(DIRECTIONS_DIR)
-    # Load CF plan
-    if os.path.exists(CF_PLAN_PATH):
-        with open(CF_PLAN_PATH, 'r') as f:
-            cf_plan = json.load(f)
-        selected_indices = get_sampled_indices_from_plan(cf_plan)
-    else:
-        selected_indices = list(range(len(latents)))
+    # Select all latents
+    selected_indices = list(range(len(latents)))
     print(f"[INFO] Total images to generate: {len(selected_indices)}")
     # Generate CF images & metadata
     generate_cf_images(

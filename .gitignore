@@ -6,6 +6,8 @@ checkpoints/*
 data/*
 !data/.gitkeep
 results/
+eval_results/
+*wacv
 
 # Ignore toàn bộ thư mục sau và mọi file/thu mục con của chúng
 stylegan3/
