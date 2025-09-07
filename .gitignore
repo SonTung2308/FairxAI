@@ -1,28 +1,39 @@
-# Ignore toàn bộ nội dung bên trong checkpoints, nhưng vẫn giữ thư mục
-checkpoints/*
-!checkpoints/.gitkeep
+# Data và checkpoints
+data/
+checkpoints/
+*.pth
+*.pkl
+*.h5
 
-# Ignore toàn bộ nội dung bên trong data, nhưng vẫn giữ thư mục
-data/*
-!data/.gitkeep
-results/
-eval_results/
-*wacv
-
-# Ignore toàn bộ thư mục sau và mọi file/thu mục con của chúng
-stylegan3/
-editing_vectors/
-pretrained/
-latents/*.npy
-editing_vectors/*.pt
-counterfactuals/
-results/cf_plannning/
-mlruns/
-
-# (Tùy chọn) Ignore một số file hệ thống và cache
+# Python
 __pycache__/
 *.pyc
 *.pyo
-*.pyd
-.DS_Store
+*.egg-info/
+.pytest_cache/
+
+# Jupyter Notebook
 .ipynb_checkpoints/
+
+# Environment
+.env
+.venv/
+env/
+venv/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+wandb/
+
+# Large model files
+*.bin
+*.safetensors
